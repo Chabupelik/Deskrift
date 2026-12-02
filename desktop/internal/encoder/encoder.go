@@ -45,5 +45,20 @@ func resolveProfile(quality string) ProfileParams {
 	if p, ok := qualityProfiles[quality]; ok {
 		return p
 	}
-	return qualityProfiles["medium"]
+	return qualityProfiles["high"]
+}
+
+// ResolveProfileParams returns the effective profile parameters for quality and optional fps override.
+func ResolveProfileParams(quality string, fps int) ProfileParams {
+	p := resolveProfile(quality)
+	if fps > 0 {
+		if fps < 5 {
+			fps = 5
+		} else if fps > 120 {
+			fps = 120
+		}
+		p.FPS = fps
+		p.GOP = fps * 2
+	}
+	return p
 }

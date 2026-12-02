@@ -13,6 +13,7 @@ type Config struct {
 	ServerURL string `json:"server_url"`
 	PCSecret  string `json:"pc_secret"`
 	Quality   string `json:"quality"`
+	FPS       int    `json:"fps,omitempty"`
 	Autostart bool   `json:"autostart"`
 }
 

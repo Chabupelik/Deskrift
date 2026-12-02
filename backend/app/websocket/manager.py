@@ -10,7 +10,14 @@ from fastapi import WebSocket
 logger = logging.getLogger(__name__)
 
 MAX_CTRL_QUEUE = 128
-MAX_VIDEO_QUEUE = 8
+MAX_VIDEO_QUEUE = 16
+
+
+async def _close_ws_safely(ws: WebSocket, label: str) -> None:
+    try:
+        await asyncio.wait_for(ws.close(code=1000), timeout=1.0)
+    except Exception as exc:
+        logger.warning("Failed to close previous %s connection: %s", label, exc)
 
 
 @dataclass
@@ -37,10 +44,7 @@ class ConnectionManager:
         self.pc = ws
         if old_ws is not None:
             logger.info("Closing existing PC connection")
-            try:
-                await old_ws.close(code=1000)
-            except Exception as exc:
-                logger.warning("Failed to close previous PC connection: %s", exc)
+            asyncio.create_task(_close_ws_safely(old_ws, "PC"))
         logger.info("Desktop agent connected")
 
     def disconnect_pc(self, ws: WebSocket | None = None) -> bool:

@@ -171,6 +171,11 @@ func New() *Encoder {
 
 // StartWithContext initializes and starts a native capture+encode session tied to ctx.
 func (e *Encoder) StartWithContext(ctx context.Context, quality string, outputIdx, offsetX, offsetY, width, height int) error {
+	return e.StartWithParams(ctx, quality, 0, outputIdx, offsetX, offsetY, width, height)
+}
+
+// StartWithParams initializes and starts a native capture+encode session with explicit quality and FPS override.
+func (e *Encoder) StartWithParams(ctx context.Context, quality string, fps, outputIdx, offsetX, offsetY, width, height int) error {
 	if err := ensureMediaDLL(); err != nil {
 		return err
 	}
@@ -180,7 +185,7 @@ func (e *Encoder) StartWithContext(ctx context.Context, quality string, outputId
 
 	e.stopLocked()
 
-	p := resolveProfile(quality)
+	p := ResolveProfileParams(quality, fps)
 	cfg := nativeConfig{
 		OutputIdx:  int32(outputIdx),
 		Left:       int32(offsetX),

@@ -99,6 +99,28 @@ class TestConnectionManagerAndStream(unittest.IsolatedAsyncioTestCase):
         await svc.handle_pc_stream(pc_ws)  # type: ignore[arg-type]
         self.assertFalse(mgr.pc_online)
 
+    async def test_pc_video_overflow_requests_keyframe_and_handoff(self) -> None:
+        mgr = ConnectionManager()
+        auth_srv = SimpleNamespace()
+        svc = StreamService(mgr, auth_srv)  # type: ignore[arg-type]
+
+        browser_ws = _FakeWebSocket()
+        await mgr.connect_browser(browser_ws, token="tok-overflow")
+
+        old_pc = _FakeWebSocket()
+        await mgr.connect_pc(old_pc)  # type: ignore[arg-type]
+
+        frames = [{"bytes": bytes([0, i])} for i in range(MAX_VIDEO_QUEUE + 1)]
+        frames.append({"type": "websocket.disconnect", "code": 1000})
+        new_pc = _FakeWebSocket(incoming=frames)
+        await svc.handle_pc_stream(new_pc)  # type: ignore[arg-type]
+        await asyncio.sleep(0)
+
+        self.assertTrue(old_pc.closed)
+        self.assertIn('{"type": "start_stream"}', new_pc.sent_text)
+        self.assertIn('{"type": "request_keyframe"}', new_pc.sent_text)
+        await mgr.close_browser()
+
 
 class TestSecurityChecks(unittest.TestCase):
     def test_get_client_ip_rejects_spoofing_from_public_peer(self) -> None:

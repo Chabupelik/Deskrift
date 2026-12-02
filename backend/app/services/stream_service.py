@@ -39,7 +39,15 @@ class StreamService:
                     logger.info("PC websocket disconnected: code=%s", msg.get("code"))
                     break
                 if msg.get("bytes"):
-                    await self.manager.send_to_browser(msg["bytes"])
+                    queued = await self.manager.send_to_browser(msg["bytes"])
+                    if (
+                        not queued
+                        and self.manager.browser_online
+                        and self.manager.pc is websocket
+                    ):
+                        await self.manager.send_text_to_pc(
+                            json.dumps({"type": "request_keyframe"})
+                        )
                 elif msg.get("text"):
                     await self.manager.send_text_to_browser(msg["text"])
         except WebSocketDisconnect as exc:

@@ -73,6 +73,8 @@ type Client struct {
 	session           *connSession
 	streamCancel      context.CancelFunc
 	streamGen         uint64
+	activeQuality     string
+	activeFPS         int
 	lastKeyframeReq   time.Time
 	done              chan struct{}
 	status            string
@@ -266,6 +268,9 @@ func (c *Client) connect(serverURL, pcSecret string) error {
 		case "set_monitor":
 			log.Printf("[relay] cmd: set_monitor index=%d", ev.Index)
 			c.switchMonitor(ev.Index)
+		case "set_quality":
+			log.Printf("[relay] cmd: set_quality quality=%q fps=%d", ev.Quality, ev.FPS)
+			c.setStreamProfile(ev.Quality, ev.FPS)
 		case "request_keyframe":
 			log.Printf("[relay] cmd: request_keyframe")
 			c.handleKeyframeRequest()
@@ -401,6 +406,38 @@ func (c *Client) handleKeyframeRequest() {
 	c.enc.RequestIDR()
 }
 
+func (c *Client) setStreamProfile(quality string, fps int) {
+	c.mu.Lock()
+	curQ := c.cfg.Quality
+	if curQ == "" {
+		curQ = "high"
+	}
+	nextQ := strings.ToLower(strings.TrimSpace(quality))
+	switch nextQ {
+	case "high", "medium", "low":
+	default:
+		nextQ = curQ
+	}
+	nextEff := encoder.ResolveProfileParams(nextQ, fps)
+	curEff := encoder.ResolveProfileParams(c.activeQuality, c.activeFPS)
+	isStreaming := c.streamCancel != nil
+	sess := c.session
+
+	unchanged := isStreaming && c.activeQuality == nextQ && curEff.FPS == nextEff.FPS
+	c.cfg.Quality = nextQ
+	c.cfg.FPS = nextEff.FPS
+	cfgCopy := *c.cfg
+	c.mu.Unlock()
+
+	_ = cfgCopy.Save()
+	if unchanged || !isStreaming || sess == nil {
+		return
+	}
+
+	c.stopStreaming()
+	c.startStreaming(sess)
+}
+
 func (c *Client) startStreaming(sess *connSession) {
 	if sess == nil {
 		return
@@ -413,6 +450,10 @@ func (c *Client) startStreaming(sess *connSession) {
 		return
 	}
 	quality := c.cfg.Quality
+	if quality == "" {
+		quality = "high"
+	}
+	fps := c.cfg.FPS
 	c.monitors = mons
 	if c.currentMonitorIdx >= len(c.monitors) {
 		c.currentMonitorIdx = 0
@@ -424,6 +465,8 @@ func (c *Client) startStreaming(sess *connSession) {
 	streamCtx, streamCancel := context.WithCancel(sess.ctx)
 	c.streamCancel = streamCancel
 	c.streamGen++
+	c.activeQuality = quality
+	c.activeFPS = encoder.ResolveProfileParams(quality, fps).FPS
 	c.mu.Unlock()
 
 	c.input.SetMonitor(activeMon)
@@ -449,6 +492,13 @@ drained:
 
 			c.mu.Lock()
 			q := c.cfg.Quality
+			reqFPS := c.cfg.FPS
+			if q == "" {
+				q = quality
+			}
+			effFPS := encoder.ResolveProfileParams(q, reqFPS).FPS
+			c.activeQuality = q
+			c.activeFPS = effFPS
 			monsNow := monitor.GetAllMonitors()
 			c.monitors = monsNow
 			if c.currentMonitorIdx >= len(c.monitors) {
@@ -459,18 +509,15 @@ drained:
 			cur := c.currentMonitorIdx
 			c.mu.Unlock()
 
-			if q == "" {
-				q = quality
-			}
 			c.input.SetMonitor(mon)
 			c.sendMonitorInfo(sess, mon, cnt, cur)
 
-			if err := c.enc.StartWithContext(streamCtx, q, mon.Index, mon.Left, mon.Top, mon.Width, mon.Height); err != nil {
+			if err := c.enc.StartWithParams(streamCtx, q, reqFPS, mon.Index, mon.Left, mon.Top, mon.Width, mon.Height); err != nil {
 				log.Printf("[relay] encoder start error: %v", err)
 				select {
 				case <-streamCtx.Done():
 					return
-				case <-time.After(500 * time.Millisecond):
+				case <-time.After(300 * time.Millisecond):
 					continue
 				}
 			}
@@ -569,7 +616,7 @@ drained:
 			select {
 			case <-streamCtx.Done():
 				return
-			case <-time.After(300 * time.Millisecond):
+			case <-time.After(80 * time.Millisecond):
 			}
 		}
 	}()

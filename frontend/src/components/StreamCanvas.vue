@@ -118,45 +118,114 @@
       <span v-if="stats.lastError" class="diag-err">• {{ stats.lastError }}</span>
     </div>
 
-    <div class="toolbar-trigger" @mouseenter="isToolbarVisible = true" @copy.stop.prevent @cut.stop.prevent>
+    <div
+      ref="toolbarRef"
+      class="toolbar-dock"
+      :class="{ collapsed: isToolbarCollapsed, dragging: isDraggingToolbar }"
+      :style="toolbarStyle"
+      @mouseenter="isToolbarVisible = true"
+      @mouseleave="isToolbarVisible = false"
+      @pointerdown.stop
+      @pointermove.stop
+      @pointerup.stop
+      @keydown.stop
+      @keyup.stop
+      @copy.stop.prevent
+      @cut.stop.prevent
+    >
       <div
         class="toolbar"
-        :class="{ visible: isToolbarVisible }"
-        @mouseleave="isToolbarVisible = false"
+        :class="{ visible: isToolbarVisible || isDraggingToolbar }"
       >
-        <span class="status-dot" :class="{ online: stream.pcOnline && stream.connected }" />
-        <span class="status-label">{{ stream.pcOnline ? 'В сети' : 'Ожидание' }}</span>
-        <button v-if="monitorCount > 1" class="btn-monitor" @click="switchMonitor" title="Переключить монитор">
-          <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round">
-            <rect x="2" y="3" width="20" height="14" rx="2" ry="2"/>
-            <line x1="8" y1="21" x2="16" y2="21"/>
-            <line x1="12" y1="17" x2="12" y2="21"/>
-          </svg>
-          <span>Монитор {{ currentMonitorNumber }} / {{ monitorCount }}</span>
-        </button>
         <button
-          class="btn-monitor"
-          :class="{ 'is-active': showRemoteCursor }"
-          @click="showRemoteCursor = !showRemoteCursor"
-          :title="showRemoteCursor ? 'Скрыть удалённый курсор' : 'Показать удалённый курсор'"
+          class="drag-handle"
+          type="button"
+          title="Перетащить панель в любое место"
+          @pointerdown.stop.prevent="startToolbarDrag"
         >
-          <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round">
-            <path d="M4 4l7 17 2.5-7.5L21 11 4 4z"/>
+          <svg width="12" height="14" viewBox="0 0 12 14" fill="currentColor" aria-hidden="true">
+            <circle cx="3" cy="3" r="1.2" /><circle cx="9" cy="3" r="1.2" />
+            <circle cx="3" cy="7" r="1.2" /><circle cx="9" cy="7" r="1.2" />
+            <circle cx="3" cy="11" r="1.2" /><circle cx="9" cy="11" r="1.2" />
           </svg>
         </button>
-        <button class="btn-monitor" @click="toggleFullscreen" :title="isFullscreen ? 'Выйти из полноэкранного режима' : 'На весь экран'">
-          <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round">
-            <polyline v-if="!isFullscreen" points="15 3 21 3 21 9"/>
-            <polyline v-if="!isFullscreen" points="9 21 3 21 3 15"/>
-            <line v-if="!isFullscreen" x1="21" y1="3" x2="14" y2="10"/>
-            <line v-if="!isFullscreen" x1="3" y1="21" x2="10" y2="14"/>
-            <polyline v-else points="4 14 10 14 10 20"/>
-            <polyline v-if="isFullscreen" points="20 10 14 10 14 4"/>
-            <line v-if="isFullscreen" x1="14" y1="10" x2="21" y2="3"/>
-            <line v-if="isFullscreen" x1="3" y1="21" x2="10" y2="14"/>
+        <span class="status-dot" :class="{ online: stream.pcOnline && stream.connected }" />
+
+        <template v-if="!isToolbarCollapsed">
+          <span class="status-label">{{ stream.pcOnline ? 'В сети' : 'Ожидание' }}</span>
+
+          <label class="hud-select-wrap" title="Качество видеопотока">
+            <select
+              class="hud-select"
+              :value="stream.quality"
+              @change="onQualityChange"
+            >
+              <option value="high">Макс (10M)</option>
+              <option value="medium">Среднее (4M)</option>
+              <option value="low">720p (2M)</option>
+            </select>
+          </label>
+
+          <label class="hud-select-wrap" title="Частота кадров">
+            <select
+              class="hud-select"
+              :value="stream.fps"
+              @change="onFpsChange"
+            >
+              <option :value="60">60 FPS</option>
+              <option :value="30">30 FPS</option>
+              <option :value="24">24 FPS</option>
+              <option :value="15">15 FPS</option>
+            </select>
+          </label>
+
+          <button v-if="monitorCount > 1" class="btn-monitor" @click="switchMonitor" title="Переключить монитор">
+            <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round">
+              <rect x="2" y="3" width="20" height="14" rx="2" ry="2"/>
+              <line x1="8" y1="21" x2="16" y2="21"/>
+              <line x1="12" y1="17" x2="12" y2="21"/>
+            </svg>
+            <span>Монитор {{ currentMonitorNumber }} / {{ monitorCount }}</span>
+          </button>
+
+          <button
+            class="btn-monitor"
+            :class="{ 'is-active': showRemoteCursor }"
+            @click="showRemoteCursor = !showRemoteCursor"
+            :title="showRemoteCursor ? 'Скрыть удалённый курсор' : 'Показать удалённый курсор'"
+          >
+            <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round">
+              <path d="M4 4l7 17 2.5-7.5L21 11 4 4z"/>
+            </svg>
+          </button>
+
+          <button class="btn-monitor" @click="toggleFullscreen" :title="isFullscreen ? 'Выйти из полноэкранного режима' : 'На весь экран'">
+            <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round">
+              <polyline v-if="!isFullscreen" points="15 3 21 3 21 9"/>
+              <polyline v-if="!isFullscreen" points="9 21 3 21 3 15"/>
+              <line v-if="!isFullscreen" x1="21" y1="3" x2="14" y2="10"/>
+              <line v-if="!isFullscreen" x1="3" y1="21" x2="10" y2="14"/>
+              <polyline v-else points="4 14 10 14 10 20"/>
+              <polyline v-if="isFullscreen" points="20 10 14 10 14 4"/>
+              <line v-if="isFullscreen" x1="14" y1="10" x2="21" y2="3"/>
+              <line v-if="isFullscreen" x1="3" y1="21" x2="10" y2="14"/>
+            </svg>
+          </button>
+        </template>
+
+        <button
+          class="btn-monitor btn-collapse"
+          type="button"
+          @click="toggleToolbarCollapse"
+          :title="isToolbarCollapsed ? 'Развернуть панель' : 'Свернуть панель'"
+        >
+          <svg width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round">
+            <polyline v-if="isToolbarCollapsed" points="9 18 15 12 9 6" />
+            <polyline v-else points="15 18 9 12 15 6" />
           </svg>
         </button>
-        <button class="btn-exit" @click="returnToLogin" title="Завершить сессию">
+
+        <button v-if="!isToolbarCollapsed" class="btn-exit" @click="returnToLogin" title="Завершить сессию">
           <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round">
             <line x1="18" y1="6" x2="6" y2="18"/>
             <line x1="6" y1="6" x2="18" y2="18"/>
@@ -168,10 +237,10 @@
 </template>
 
 <script setup lang="ts">
-import { onMounted, onUnmounted, ref } from 'vue'
+import { computed, nextTick, onMounted, onUnmounted, ref } from 'vue'
 import { useRouter } from 'vue-router'
 import { useAuthStore } from '../stores/auth'
-import { useStreamStore } from '../stores/stream'
+import { useStreamStore, type StreamQuality } from '../stores/stream'
 
 const router = useRouter()
 const auth = useAuthStore()
@@ -184,6 +253,12 @@ const isDisconnected = ref(false)
 const currentMonitorNumber = ref(1)
 const monitorCount = ref(1)
 const isToolbarVisible = ref(false)
+const isToolbarCollapsed = ref(
+  typeof localStorage !== 'undefined' && localStorage.getItem('deskrift_toolbar_collapsed') === '1',
+)
+const isDraggingToolbar = ref(false)
+const toolbarRef = ref<HTMLDivElement>()
+const toolbarPos = ref<{ x: number; y: number } | null>(loadToolbarPos())
 const isFullscreen = ref(false)
 const videoAspectRatio = ref(16 / 9)
 const showRemoteCursor = ref(true)
@@ -208,6 +283,118 @@ let hasKeyframe = false
 let awaitingKeyframe = false
 let lastKeyframeReqAt = 0
 let diagTimer: ReturnType<typeof setTimeout> | null = null
+let recoveryRetryTimer: ReturnType<typeof setTimeout> | null = null
+let dragOffsetX = 0
+let dragOffsetY = 0
+let dragMoveHandler: ((e: PointerEvent) => void) | null = null
+let dragEndHandler: ((e: PointerEvent) => void) | null = null
+
+function loadToolbarPos(): { x: number; y: number } | null {
+  if (typeof localStorage === 'undefined') return null
+  try {
+    const raw = localStorage.getItem('deskrift_toolbar_pos')
+    if (!raw) return null
+    const p = JSON.parse(raw)
+    if (typeof p?.x === 'number' && typeof p?.y === 'number') {
+      return { x: p.x, y: p.y }
+    }
+  } catch {}
+  return null
+}
+
+const toolbarStyle = computed(() => {
+  if (!toolbarPos.value) return undefined
+  return {
+    left: `${toolbarPos.value.x}px`,
+    top: `${toolbarPos.value.y}px`,
+    transform: 'none',
+  }
+})
+
+function clampToolbarPos(x: number, y: number): { x: number; y: number } {
+  const el = toolbarRef.value
+  const w = el ? el.offsetWidth : 280
+  const h = el ? el.offsetHeight : 38
+  const maxX = Math.max(8, window.innerWidth - w - 8)
+  const maxY = Math.max(8, window.innerHeight - h - 8)
+  return {
+    x: Math.round(Math.max(8, Math.min(maxX, x))),
+    y: Math.round(Math.max(8, Math.min(maxY, y))),
+  }
+}
+
+function onViewportResize() {
+  if (toolbarPos.value) {
+    toolbarPos.value = clampToolbarPos(toolbarPos.value.x, toolbarPos.value.y)
+  }
+}
+
+function startToolbarDrag(e: PointerEvent) {
+  const el = toolbarRef.value
+  if (!el) return
+  const rect = el.getBoundingClientRect()
+  isDraggingToolbar.value = true
+  dragOffsetX = e.clientX - rect.left
+  dragOffsetY = e.clientY - rect.top
+
+  const move = (ev: PointerEvent) => {
+    toolbarPos.value = clampToolbarPos(ev.clientX - dragOffsetX, ev.clientY - dragOffsetY)
+  }
+  const stop = () => {
+    isDraggingToolbar.value = false
+    if (toolbarPos.value && typeof localStorage !== 'undefined') {
+      localStorage.setItem('deskrift_toolbar_pos', JSON.stringify(toolbarPos.value))
+    }
+    window.removeEventListener('pointermove', move)
+    window.removeEventListener('pointerup', stop)
+    window.removeEventListener('pointercancel', stop)
+    dragMoveHandler = null
+    dragEndHandler = null
+  }
+  dragMoveHandler = move
+  dragEndHandler = stop
+  window.addEventListener('pointermove', move)
+  window.addEventListener('pointerup', stop)
+  window.addEventListener('pointercancel', stop)
+}
+
+function toggleToolbarCollapse() {
+  isToolbarCollapsed.value = !isToolbarCollapsed.value
+  if (typeof localStorage !== 'undefined') {
+    localStorage.setItem('deskrift_toolbar_collapsed', isToolbarCollapsed.value ? '1' : '0')
+  }
+  if (toolbarPos.value) {
+    nextTick(() => {
+      if (toolbarPos.value) {
+        toolbarPos.value = clampToolbarPos(toolbarPos.value.x, toolbarPos.value.y)
+      }
+    })
+  }
+}
+
+function sendStreamProfile() {
+  if (!ws || ws.readyState !== WebSocket.OPEN || !stream.pcOnline) return
+  ws.send(JSON.stringify({
+    type: 'set_quality',
+    quality: stream.quality,
+    fps: stream.fps,
+  }))
+}
+
+function onQualityChange(e: Event) {
+  const target = e.target as HTMLSelectElement
+  const val = target.value as StreamQuality
+  stream.setQuality(val)
+  sendStreamProfile()
+  containerRef.value?.focus()
+}
+
+function onFpsChange(e: Event) {
+  const target = e.target as HTMLSelectElement
+  stream.setFPS(Number(target.value))
+  sendStreamProfile()
+  containerRef.value?.focus()
+}
 
 async function getSupportedH264Codec(): Promise<string> {
   const candidates = [
@@ -238,7 +425,7 @@ async function getSupportedH264Codec(): Promise<string> {
 
 function requestKeyframe() {
   const now = performance.now()
-  if (now - lastKeyframeReqAt < 3000) return
+  if (now - lastKeyframeReqAt < 500) return
   if (ws && ws.readyState === WebSocket.OPEN && stream.pcOnline) {
     lastKeyframeReqAt = now
     ws.send(JSON.stringify({ type: 'request_keyframe' }))
@@ -473,7 +660,12 @@ onMounted(async () => {
   }
 
   window.addEventListener('blur', onWindowBlur)
+  window.addEventListener('resize', onViewportResize)
   document.addEventListener('fullscreenchange', onFullscreenChange)
+
+  if (toolbarPos.value) {
+    toolbarPos.value = clampToolbarPos(toolbarPos.value.x, toolbarPos.value.y)
+  }
 
   const canvas = canvasRef.value!
   const isChromium = typeof window !== 'undefined' && 'chrome' in window
@@ -484,13 +676,24 @@ onMounted(async () => {
   activeCodec = await getSupportedH264Codec()
   if (unmounted) return
 
+  let lastMonitorW = 0
+  let lastMonitorH = 0
+  let lastVideoW = 0
+  let lastVideoH = 0
+
   function scheduleDiagCheck() {
     if (diagTimer !== null) clearTimeout(diagTimer)
+    if (recoveryRetryTimer !== null) clearTimeout(recoveryRetryTimer)
+    recoveryRetryTimer = setTimeout(() => {
+      if (!unmounted && stream.pcOnline && stats.value.decodedFrames === 0) {
+        requestKeyframe()
+      }
+    }, 1200)
     diagTimer = setTimeout(() => {
       if (!unmounted && stream.pcOnline && stats.value.decodedFrames === 0) {
         showStreamDiagnostic.value = true
       }
-    }, 3000)
+    }, 3500)
   }
 
   function makeDecoder(codecStr: string) {
@@ -596,24 +799,46 @@ onMounted(async () => {
         const msg = JSON.parse(event.data)
         if (msg.type === 'pc_status') {
           stream.pcOnline = !!msg.online
+          stats.value.rxFrames = 0
+          stats.value.rxKeys = 0
+          stats.value.decodedFrames = 0
+          stats.value.lastError = ''
+          lastMonitorW = 0
+          lastMonitorH = 0
+          lastVideoW = 0
+          lastVideoH = 0
+          showStreamDiagnostic.value = false
+          resetDecoder(activeCodec)
           if (msg.online) {
+            sendStreamProfile()
             scheduleDiagCheck()
-          } else {
-            hasKeyframe = false
-            showStreamDiagnostic.value = false
           }
         } else if (msg.type === 'monitor_info') {
           if (typeof msg.current === 'number') currentMonitorNumber.value = msg.current
           if (typeof msg.count === 'number') monitorCount.value = msg.count
           if (typeof msg.width === 'number' && typeof msg.height === 'number' && msg.width > 0 && msg.height > 0) {
+            if (lastMonitorW > 0 && (msg.width !== lastMonitorW || msg.height !== lastMonitorH)) {
+              stats.value.decodedFrames = 0
+              resetDecoder(activeCodec)
+              scheduleDiagCheck()
+            }
+            lastMonitorW = msg.width
+            lastMonitorH = msg.height
             stream.remoteWidth = msg.width
             stream.remoteHeight = msg.height
             videoAspectRatio.value = msg.width / msg.height
           }
         } else if (msg.type === 'video_config' && typeof msg.codec === 'string' && msg.codec) {
           const targetCodec = msg.codec
-          // Only upgrade codec config if stream uses a higher profile/level (e.g. >1080p Level 5.1)
-          // so we don't tear down a working Level 4.2 decoder right as the first IDR arrives.
+          const vW = typeof msg.width === 'number' ? msg.width : 0
+          const vH = typeof msg.height === 'number' ? msg.height : 0
+          const dimChanged = vW > 0 && vH > 0 && lastVideoW > 0 && (vW !== lastVideoW || vH !== lastVideoH)
+          if (vW > 0 && vH > 0) {
+            lastVideoW = vW
+            lastVideoH = vH
+          }
+          // Reset decoder when codec level increases or stream resolution changes so browser
+          // switches smoothly across agents / Sandbox window resizes without stale DPB state.
           const targetLevel = parseInt(targetCodec.slice(-2), 16) || 0
           const activeLevel = parseInt(activeCodec.slice(-2), 16) || 0
           if (targetLevel > activeLevel && typeof VideoDecoder !== 'undefined' && 'isConfigSupported' in VideoDecoder) {
@@ -622,11 +847,13 @@ onMounted(async () => {
               hardwareAcceleration: hwAccel,
               optimizeForLatency: true,
             }).then((sup: any) => {
-              if (!unmounted && sup && sup.supported && targetCodec !== activeCodec) {
+              if (!unmounted && sup && sup.supported && (targetCodec !== activeCodec || dimChanged)) {
                 activeCodec = targetCodec
                 resetDecoder(activeCodec)
               }
             }).catch(() => {})
+          } else if (dimChanged) {
+            resetDecoder(activeCodec)
           }
         } else if (msg.type === 'cursor') {
           if (msg.css && canvas) {
@@ -702,7 +929,13 @@ onMounted(async () => {
 onUnmounted(() => {
   unmounted = true
   window.removeEventListener('blur', onWindowBlur)
+  window.removeEventListener('resize', onViewportResize)
   document.removeEventListener('fullscreenchange', onFullscreenChange)
+  if (dragMoveHandler) window.removeEventListener('pointermove', dragMoveHandler)
+  if (dragEndHandler) {
+    window.removeEventListener('pointerup', dragEndHandler)
+    window.removeEventListener('pointercancel', dragEndHandler)
+  }
   if (moveTimer !== null) {
     clearTimeout(moveTimer)
     moveTimer = null
@@ -710,6 +943,10 @@ onUnmounted(() => {
   if (diagTimer !== null) {
     clearTimeout(diagTimer)
     diagTimer = null
+  }
+  if (recoveryRetryTimer !== null) {
+    clearTimeout(recoveryRetryTimer)
+    recoveryRetryTimer = null
   }
   if (ws) {
     ws.close()
@@ -876,13 +1113,13 @@ onUnmounted(() => {
   background: #e4e4e7;
 }
 
-.toolbar-trigger {
+.toolbar-dock {
   position: absolute;
-  top: 0;
-  right: 0;
-  padding: 1rem;
+  top: 10px;
+  left: 50%;
+  transform: translateX(-50%);
   z-index: 30;
-  pointer-events: none;
+  pointer-events: auto;
   user-select: none;
   -webkit-user-select: none;
 }
@@ -890,22 +1127,71 @@ onUnmounted(() => {
 .toolbar {
   display: flex;
   align-items: center;
-  gap: 0.5rem;
-  background: rgba(18, 18, 21, 0.85);
+  gap: 0.4rem;
+  background: rgba(18, 18, 21, 0.86);
   backdrop-filter: blur(8px);
   border: 1px solid #27272a;
   border-radius: 8px;
-  padding: 0.35rem 0.65rem;
-  opacity: 0.15;
-  transition: opacity 0.2s ease, transform 0.2s ease;
+  padding: 0.3rem 0.55rem;
+  opacity: 0.3;
+  transition: opacity 0.18s ease;
   pointer-events: auto;
   user-select: none;
   -webkit-user-select: none;
 }
 
 .toolbar:hover,
+.toolbar:focus-within,
 .toolbar.visible {
   opacity: 1;
+}
+
+.drag-handle {
+  background: transparent;
+  border: none;
+  color: #71717a;
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  padding: 0.15rem 0.2rem;
+  cursor: grab;
+  border-radius: 4px;
+}
+
+.drag-handle:hover {
+  color: #d4d4d8;
+}
+
+.toolbar-dock.dragging .drag-handle {
+  cursor: grabbing;
+  color: #ffffff;
+}
+
+.hud-select-wrap {
+  display: inline-flex;
+  align-items: center;
+}
+
+.hud-select {
+  background: rgba(39, 39, 42, 0.75);
+  border: 1px solid #3f3f46;
+  color: #e4e4e7;
+  font-size: 0.72rem;
+  font-weight: 500;
+  padding: 0.22rem 0.4rem;
+  border-radius: 6px;
+  cursor: pointer;
+  outline: none;
+}
+
+.hud-select:hover,
+.hud-select:focus {
+  border-color: #71717a;
+  background: #27272a;
+}
+
+.btn-collapse {
+  padding: 0.22rem 0.35rem;
 }
 
 .status-dot {

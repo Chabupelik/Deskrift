@@ -1192,38 +1192,35 @@ public:
 
     // Captures screen into bits_. Returns 1 if changed (or frame 0), 0 if unchanged, -1 on error/resize.
     int capture(int32_t timeout_ms, std::string& err) {
-        const uint64_t deadline = qpc_now_us() + static_cast<uint64_t>(std::max(timeout_ms, 0)) * 1000ULL;
-        do {
-            // Detect single-monitor resize (common when resizing Windows Sandbox window).
-            if (++checks_ % 20 == 0 && left_ == 0 && top_ == 0) {
-                int sw = GetSystemMetrics(SM_CXSCREEN);
-                int sh = GetSystemMetrics(SM_CYSCREEN);
-                if (sw > 0 && sh > 0 && (sw != cap_w_ || sh != cap_h_)) {
-                    err = "GDI screen resolution changed";
-                    return -1;
-                }
+        // Detect single-monitor resize immediately (common when resizing Windows Sandbox window).
+        if (left_ == 0 && top_ == 0) {
+            int sw = GetSystemMetrics(SM_CXSCREEN);
+            int sh = GetSystemMetrics(SM_CYSCREEN);
+            if (sw > 0 && sh > 0 && (sw != cap_w_ || sh != cap_h_)) {
+                err = "GDI screen resolution changed";
+                return -1;
             }
+        }
 
-            if (!BitBlt(mem_dc_, 0, 0, cap_w_, cap_h_, screen_dc_, left_, top_, SRCCOPY | CAPTUREBLT)) {
-                DWORD e1 = GetLastError();
-                if (e1 == ERROR_ACCESS_DENIED || !BitBlt(mem_dc_, 0, 0, cap_w_, cap_h_, screen_dc_, left_, top_, SRCCOPY)) {
-                    DWORD e2 = (e1 == ERROR_ACCESS_DENIED) ? e1 : GetLastError();
-                    err = "BitBlt failed (err=" + std::to_string(e2) + ")";
-                    return -1;
-                }
+        if (!BitBlt(mem_dc_, 0, 0, cap_w_, cap_h_, screen_dc_, left_, top_, SRCCOPY | CAPTUREBLT)) {
+            DWORD e1 = GetLastError();
+            if (e1 == ERROR_ACCESS_DENIED || !BitBlt(mem_dc_, 0, 0, cap_w_, cap_h_, screen_dc_, left_, top_, SRCCOPY)) {
+                DWORD e2 = (e1 == ERROR_ACCESS_DENIED) ? e1 : GetLastError();
+                err = "BitBlt failed (err=" + std::to_string(e2) + ")";
+                return -1;
             }
+        }
 
-            if (!has_frame_ || std::memcmp(bits_, prev_bits_.data(), buf_bytes_) != 0) {
-                std::memcpy(prev_bits_.data(), bits_, buf_bytes_);
-                has_frame_ = true;
-                return 1;
-            }
+        if (!has_frame_ || std::memcmp(bits_, prev_bits_.data(), buf_bytes_) != 0) {
+            std::memcpy(prev_bits_.data(), bits_, buf_bytes_);
+            has_frame_ = true;
+            return 1;
+        }
 
-            if (qpc_now_us() >= deadline) {
-                return 0;
-            }
-            Sleep(12);
-        } while (true);
+        if (timeout_ms > 0) {
+            Sleep(static_cast<DWORD>(std::min<int32_t>(timeout_ms, 25)));
+        }
+        return 0;
     }
 
     const uint8_t* bits() const { return bits_; }
@@ -1271,7 +1268,6 @@ private:
     int32_t enc_w_ = 0;
     int32_t enc_h_ = 0;
     int32_t stride_ = 0;
-    uint32_t checks_ = 0;
     bool has_frame_ = false;
 };
 
@@ -1388,7 +1384,8 @@ struct DeskriftSession {
         const uint64_t pts_ms = (qpc_now_us() - start_us) / 1000;
 
         if (mode == Mode::DxgiNvenc) {
-            int acq = dxgi->acquire(timeout_ms, true, err);
+            int32_t wait_ms = (force_idr && dxgi->has_frame()) ? 0 : timeout_ms;
+            int acq = dxgi->acquire(wait_ms, true, err);
             if (acq < 0) return -1;
             if (acq == 0) {
                 if (force_idr && dxgi->has_frame()) {
@@ -1401,7 +1398,8 @@ struct DeskriftSession {
                 return -1;
             }
         } else if (mode == Mode::DxgiOpenH264) {
-            int acq = dxgi->acquire(timeout_ms, false, err);
+            int32_t wait_ms = (force_idr && dxgi->has_frame()) ? 0 : timeout_ms;
+            int acq = dxgi->acquire(wait_ms, false, err);
             if (acq < 0) return -1;
             if (acq == 0 && !(force_idr && dxgi->has_frame())) {
                 return 0;
@@ -1422,7 +1420,8 @@ struct DeskriftSession {
             dxgi->unmap_staging();
             if (!ok) return -1;
         } else {
-            int cap = gdi->capture(timeout_ms, err);
+            int32_t wait_ms = (force_idr && gdi->has_frame()) ? 0 : timeout_ms;
+            int cap = gdi->capture(wait_ms, err);
             if (cap < 0) return -1;
             if (cap == 0 && !(force_idr && gdi->has_frame())) {
                 return 0;

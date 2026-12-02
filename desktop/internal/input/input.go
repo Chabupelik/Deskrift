@@ -203,18 +203,20 @@ var codeMap = map[string]keySpec{
 }
 
 type InputEvent struct {
-	Type   string `json:"type"`
-	Index  int    `json:"index,omitempty"`
-	X      *int   `json:"x,omitempty"`
-	Y      *int   `json:"y,omitempty"`
-	SW     int    `json:"sw,omitempty"`
-	SH     int    `json:"sh,omitempty"`
-	Button string `json:"button,omitempty"`
-	Key    int    `json:"key,omitempty"`
-	Code   string `json:"code,omitempty"`
-	Delta  int    `json:"delta,omitempty"`
-	DeltaX int    `json:"deltaX,omitempty"`
-	Text   string `json:"text,omitempty"`
+	Type    string `json:"type"`
+	Index   int    `json:"index,omitempty"`
+	Quality string `json:"quality,omitempty"`
+	FPS     int    `json:"fps,omitempty"`
+	X       *int   `json:"x,omitempty"`
+	Y       *int   `json:"y,omitempty"`
+	SW      int    `json:"sw,omitempty"`
+	SH      int    `json:"sh,omitempty"`
+	Button  string `json:"button,omitempty"`
+	Key     int    `json:"key,omitempty"`
+	Code    string `json:"code,omitempty"`
+	Delta   int    `json:"delta,omitempty"`
+	DeltaX  int    `json:"deltaX,omitempty"`
+	Text    string `json:"text,omitempty"`
 }
 
 type Handler struct {

@@ -29,7 +29,6 @@ type SettingsWindow struct {
 	win          *wui.Window
 	txtServer    *wui.EditLine
 	txtSecret    *wui.EditLine
-	cmbQuality   *wui.ComboBox
 	chkAutostart *wui.CheckBox
 	lblStatus    *wui.Label
 	isShown      bool
@@ -50,7 +49,7 @@ func (s *SettingsWindow) initUI() {
 
 	win := wui.NewWindow()
 	win.SetTitle("Deskrift — Настройки")
-	win.SetInnerSize(420, 360)
+	win.SetInnerSize(420, 294)
 	win.SetFont(font)
 	win.SetResizable(false)
 	win.SetHasMaxButton(false)
@@ -90,31 +89,8 @@ func (s *SettingsWindow) initUI() {
 	win.Add(txtSecret)
 	s.txtSecret = txtSecret
 
-	lblQuality := wui.NewLabel()
-	lblQuality.SetText("Качество трансляции:")
-	lblQuality.SetBounds(24, 192, 370, 18)
-	win.Add(lblQuality)
-
-	cmbQuality := wui.NewComboBox()
-	cmbQuality.SetBounds(24, 214, 370, 24)
-	cmbQuality.SetItems([]string{
-		"High (60 FPS, 6-8 Mbps)",
-		"Medium (30 FPS, 3-4 Mbps)",
-		"Low (24 FPS, 1.5-2 Mbps)",
-	})
-	switch s.cfg.Quality {
-	case "medium":
-		cmbQuality.SetSelectedIndex(1)
-	case "low":
-		cmbQuality.SetSelectedIndex(2)
-	default:
-		cmbQuality.SetSelectedIndex(0)
-	}
-	win.Add(cmbQuality)
-	s.cmbQuality = cmbQuality
-
 	chkAutostart := wui.NewCheckBox()
-	chkAutostart.SetBounds(24, 252, 370, 22)
+	chkAutostart.SetBounds(24, 194, 370, 22)
 	chkAutostart.SetText("Запускать вместе с Windows (автозапуск)")
 	chkAutostart.SetChecked(s.cfg.Autostart)
 	win.Add(chkAutostart)
@@ -122,7 +98,7 @@ func (s *SettingsWindow) initUI() {
 
 	btnSave := wui.NewButton()
 	btnSave.SetText("Сохранить")
-	btnSave.SetBounds(160, 300, 110, 30)
+	btnSave.SetBounds(160, 240, 110, 30)
 	btnSave.SetOnClick(func() {
 		s.save()
 	})
@@ -130,7 +106,7 @@ func (s *SettingsWindow) initUI() {
 
 	btnHide := wui.NewButton()
 	btnHide.SetText("Свернуть в трей")
-	btnHide.SetBounds(280, 300, 114, 30)
+	btnHide.SetBounds(280, 240, 114, 30)
 	btnHide.SetOnClick(func() {
 		s.Hide()
 	})
@@ -153,19 +129,10 @@ func (s *SettingsWindow) save() {
 		s.txtServer.SetText(server)
 	}
 
-	quality := "high"
-	switch s.cmbQuality.SelectedIndex() {
-	case 1:
-		quality = "medium"
-	case 2:
-		quality = "low"
-	}
-
 	autostart := s.chkAutostart.Checked()
 
 	s.cfg.ServerURL = server
 	s.cfg.PCSecret = secret
-	s.cfg.Quality = quality
 	s.cfg.Autostart = autostart
 
 	_ = config.SetAutostart(autostart)
