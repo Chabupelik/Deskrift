@@ -110,6 +110,14 @@
       </div>
     </div>
 
+    <div
+      v-if="stream.connected && stream.pcOnline && showStreamDiagnostic"
+      class="diag-pill"
+    >
+      <span>Кадры: {{ stats.rxFrames }} (ключ: {{ stats.rxKeys }}, декод: {{ stats.decodedFrames }})</span>
+      <span v-if="stats.lastError" class="diag-err">• {{ stats.lastError }}</span>
+    </div>
+
     <div class="toolbar-trigger" @mouseenter="isToolbarVisible = true" @copy.stop.prevent @cut.stop.prevent>
       <div
         class="toolbar"
@@ -180,12 +188,14 @@ const isFullscreen = ref(false)
 const videoAspectRatio = ref(16 / 9)
 const showRemoteCursor = ref(true)
 const remoteCursor = ref({ x: 0.5, y: 0.5, visible: false, css: 'default' })
+const showStreamDiagnostic = ref(false)
+const stats = ref({ rxFrames: 0, rxKeys: 0, decodedFrames: 0, lastError: '' })
 
 const MOVE_THROTTLE_MS = 8 // ~125 Hz coalescing, leading edge fires immediately
 
 let ws: WebSocket | null = null
 let decoder: any = null
-let activeCodec = 'avc1.42c02a'
+let activeCodec = 'avc1.42002a'
 let hwAccel: 'prefer-hardware' | 'no-preference' = 'prefer-hardware'
 let consecutiveDecodeErrors = 0
 let unmounted = false
@@ -197,17 +207,17 @@ let pendingMouseMove: { x: number; y: number; sw: number; sh: number } | null = 
 let hasKeyframe = false
 let awaitingKeyframe = false
 let lastKeyframeReqAt = 0
+let diagTimer: ReturnType<typeof setTimeout> | null = null
 
 async function getSupportedH264Codec(): Promise<string> {
   const candidates = [
-    'avc1.42c02a', // Constrained Baseline 4.2 (1080p60)
-    'avc1.42c028', // Constrained Baseline 4.0
-    'avc1.42e02a',
     'avc1.42002a',
-    'avc1.42c033', // Constrained Baseline 5.1 (up to 4K)
-    'avc1.42e033',
-    'avc1.42001f', // Baseline 3.1
+    'avc1.42e02a',
+    'avc1.42c02a',
+    'avc1.42c028',
+    'avc1.42001f',
     'avc1.42e01f',
+    'avc1.42c033',
   ]
   if (typeof VideoDecoder !== 'undefined' && 'isConfigSupported' in VideoDecoder) {
     for (const codec of candidates) {
@@ -223,12 +233,12 @@ async function getSupportedH264Codec(): Promise<string> {
       } catch {}
     }
   }
-  return 'avc1.42c02a'
+  return 'avc1.42002a'
 }
 
 function requestKeyframe() {
   const now = performance.now()
-  if (now - lastKeyframeReqAt < 2000) return
+  if (now - lastKeyframeReqAt < 3000) return
   if (ws && ws.readyState === WebSocket.OPEN && stream.pcOnline) {
     lastKeyframeReqAt = now
     ws.send(JSON.stringify({ type: 'request_keyframe' }))
@@ -466,16 +476,30 @@ onMounted(async () => {
   document.addEventListener('fullscreenchange', onFullscreenChange)
 
   const canvas = canvasRef.value!
-  const ctx = (canvas.getContext('2d', { alpha: false, desynchronized: true }) ||
-    canvas.getContext('2d', { alpha: false }))!
+  const isChromium = typeof window !== 'undefined' && 'chrome' in window
+  const ctx = (isChromium
+    ? canvas.getContext('2d', { alpha: false, desynchronized: true })
+    : canvas.getContext('2d', { alpha: false })) || canvas.getContext('2d', { alpha: false })!
 
   activeCodec = await getSupportedH264Codec()
   if (unmounted) return
+
+  function scheduleDiagCheck() {
+    if (diagTimer !== null) clearTimeout(diagTimer)
+    diagTimer = setTimeout(() => {
+      if (!unmounted && stream.pcOnline && stats.value.decodedFrames === 0) {
+        showStreamDiagnostic.value = true
+      }
+    }, 3000)
+  }
 
   function makeDecoder(codecStr: string) {
     const d: any = new VideoDecoder({
       output(frame: VideoFrame) {
         consecutiveDecodeErrors = 0
+        stats.value.decodedFrames++
+        stats.value.lastError = ''
+        showStreamDiagnostic.value = false
         const w = frame.displayWidth || frame.codedWidth
         const h = frame.displayHeight || frame.codedHeight
         if (w > 0 && h > 0) {
@@ -493,6 +517,10 @@ onMounted(async () => {
       error(e: DOMException) {
         console.error('WebCodecs VideoDecoder error:', e)
         if (unmounted || decoder !== d) return
+        stats.value.lastError = `${e.name || 'DecodeError'}: ${e.message || 'unknown'}`
+        if (stats.value.decodedFrames === 0) {
+          showStreamDiagnostic.value = true
+        }
         consecutiveDecodeErrors++
         if (consecutiveDecodeErrors >= 1 && hwAccel === 'prefer-hardware') {
           hwAccel = 'no-preference'
@@ -568,8 +596,11 @@ onMounted(async () => {
         const msg = JSON.parse(event.data)
         if (msg.type === 'pc_status') {
           stream.pcOnline = !!msg.online
-          if (!msg.online) {
+          if (msg.online) {
+            scheduleDiagCheck()
+          } else {
             hasKeyframe = false
+            showStreamDiagnostic.value = false
           }
         } else if (msg.type === 'monitor_info') {
           if (typeof msg.current === 'number') currentMonitorNumber.value = msg.current
@@ -581,7 +612,11 @@ onMounted(async () => {
           }
         } else if (msg.type === 'video_config' && typeof msg.codec === 'string' && msg.codec) {
           const targetCodec = msg.codec
-          if (targetCodec !== activeCodec && typeof VideoDecoder !== 'undefined' && 'isConfigSupported' in VideoDecoder) {
+          // Only upgrade codec config if stream uses a higher profile/level (e.g. >1080p Level 5.1)
+          // so we don't tear down a working Level 4.2 decoder right as the first IDR arrives.
+          const targetLevel = parseInt(targetCodec.slice(-2), 16) || 0
+          const activeLevel = parseInt(activeCodec.slice(-2), 16) || 0
+          if (targetLevel > activeLevel && typeof VideoDecoder !== 'undefined' && 'isConfigSupported' in VideoDecoder) {
             ;(VideoDecoder as any).isConfigSupported({
               codec: targetCodec,
               hardwareAcceleration: hwAccel,
@@ -589,10 +624,7 @@ onMounted(async () => {
             }).then((sup: any) => {
               if (!unmounted && sup && sup.supported && targetCodec !== activeCodec) {
                 activeCodec = targetCodec
-                if (!hasKeyframe) {
-                  // No decoded keyframe yet — reconfigure right before the first IDR arrives
-                  resetDecoder(activeCodec)
-                }
+                resetDecoder(activeCodec)
               }
             }).catch(() => {})
           }
@@ -624,17 +656,20 @@ onMounted(async () => {
         if (u8.length < 2) return
 
         const isKey = u8[0] === 1
+        stats.value.rxFrames++
+        if (isKey) stats.value.rxKeys++
 
-        // Never drop an isolated P-frame while keeping the decoder alive (corrupts H.264 chain).
-        // On queue buildup: if a keyframe arrives, reset decoder cleanly and decode it now;
-        // otherwise enter awaitingKeyframe state until the next IDR arrives.
-        if (decoder.decodeQueueSize > 3) {
+        // Allow higher queue threshold before cold-start hardware decode produces its first frame.
+        const queueLimit = stats.value.decodedFrames > 0 ? 10 : 24
+        if (decoder.decodeQueueSize > queueLimit) {
           if (isKey) {
             resetDecoder(activeCodec)
           } else {
             if (!awaitingKeyframe) {
               resetDecoder(activeCodec)
-              requestKeyframe()
+              if (stats.value.decodedFrames > 0) {
+                requestKeyframe()
+              }
             }
             return
           }
@@ -646,15 +681,17 @@ onMounted(async () => {
           awaitingKeyframe = false
         }
 
-        const chunkData = new Uint8Array(event.data, 1)
+        const chunkData = event.data.slice(1)
         const chunk = new EncodedVideoChunk({
           type: isKey ? 'key' : 'delta',
           timestamp: performance.now() * 1000,
           data: chunkData,
         })
         decoder.decode(chunk)
-      } catch (err) {
+      } catch (err: any) {
         console.error('Decode error:', err)
+        stats.value.lastError = err?.message || String(err)
+        if (stats.value.decodedFrames === 0) showStreamDiagnostic.value = true
         resetDecoder(activeCodec)
         requestKeyframe()
       }
@@ -669,6 +706,10 @@ onUnmounted(() => {
   if (moveTimer !== null) {
     clearTimeout(moveTimer)
     moveTimer = null
+  }
+  if (diagTimer !== null) {
+    clearTimeout(diagTimer)
+    diagTimer = null
   }
   if (ws) {
     ws.close()
@@ -925,5 +966,27 @@ onUnmounted(() => {
 
 .btn-exit:hover {
   color: #fafafa;
+}
+
+.diag-pill {
+  position: absolute;
+  bottom: 1rem;
+  left: 50%;
+  transform: translateX(-50%);
+  z-index: 25;
+  display: flex;
+  align-items: center;
+  gap: 0.45rem;
+  background: rgba(18, 18, 21, 0.9);
+  border: 1px solid #3f3f46;
+  border-radius: 8px;
+  padding: 0.4rem 0.75rem;
+  font-size: 0.75rem;
+  color: #d4d4d8;
+  pointer-events: none;
+}
+
+.diag-err {
+  color: #f87171;
 }
 </style>

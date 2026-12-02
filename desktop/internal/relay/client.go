@@ -255,14 +255,19 @@ func (c *Client) connect(serverURL, pcSecret string) error {
 
 		switch ev.Type {
 		case "start_stream":
+			log.Printf("[relay] cmd: start_stream")
 			c.startStreaming(sess)
 		case "stop_stream":
+			log.Printf("[relay] cmd: stop_stream")
 			c.stopStreaming()
 		case "switch_monitor":
+			log.Printf("[relay] cmd: switch_monitor")
 			c.switchMonitor(-1)
 		case "set_monitor":
+			log.Printf("[relay] cmd: set_monitor index=%d", ev.Index)
 			c.switchMonitor(ev.Index)
 		case "request_keyframe":
+			log.Printf("[relay] cmd: request_keyframe")
 			c.handleKeyframeRequest()
 		default:
 			c.input.HandleEvent(&ev)
@@ -498,6 +503,7 @@ drained:
 				frameCount++
 
 				if !sentConfig && frame.Codec != "" {
+					log.Printf("[relay] sending video_config codec=%s (%dx%d), firstFrame isKey=%v bytes=%d", frame.Codec, mon.Width, mon.Height, frame.IsKey, len(frame.Data))
 					c.sendVideoConfig(sess, frame.Codec, mon.Width, mon.Height)
 					sentConfig = true
 				}
