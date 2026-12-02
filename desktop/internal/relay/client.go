@@ -553,8 +553,11 @@ drained:
 						}
 					} else {
 						// Never drop individual P-frames and keep sending later P-frames;
-						// pause until the next IDR keyframe so H.264 reference chain stays intact.
-						droppingUntilKey = true
+						// pause until an immediate forced IDR keyframe arrives.
+						if !droppingUntilKey {
+							droppingUntilKey = true
+							c.enc.RequestIDR()
+						}
 					}
 				}
 			}

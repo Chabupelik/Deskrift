@@ -285,24 +285,26 @@ public:
         int threads = std::clamp(static_cast<int>(si.dwNumberOfProcessors), 1, 4);
         threads = std::min(threads, std::max(enc_h / 16, 1));
 
-        param.iUsageType = CAMERA_VIDEO_REAL_TIME;
+        param.iUsageType = SCREEN_CONTENT_REAL_TIME;
         param.fMaxFrameRate = static_cast<float>(std::max(fps, 1));
         param.iPicWidth = enc_w;
         param.iPicHeight = enc_h;
-        param.iTargetBitrate = std::max(max_bitrate * 3 / 4, 300000);
-        param.iMaxBitrate = std::max(max_bitrate, 500000);
+        param.iTargetBitrate = std::max(max_bitrate, 500000);
+        param.iMaxBitrate = std::max(max_bitrate * 3 / 2, 1000000);
         param.iRCMode = RC_BITRATE_MODE;
+        param.iMaxQp = 34;
+        param.iMinQp = 14;
         param.iTemporalLayerNum = 1;
         param.iSpatialLayerNum = 1;
         param.bEnableDenoise = false;
         param.bEnableBackgroundDetection = false;
-        param.bEnableAdaptiveQuant = true;
+        param.bEnableAdaptiveQuant = false;
         param.bEnableFrameSkip = false; // Idle frames are skipped upstream before EncodeFrame
         param.bEnableLongTermReference = false;
         param.bEnableSceneChangeDetect = true;
         param.bPrefixNalAddingCtrl = false;
         param.iComplexityMode = LOW_COMPLEXITY;
-        param.uiIntraPeriod = static_cast<unsigned int>(std::max(gop, 1));
+        param.uiIntraPeriod = static_cast<unsigned int>(std::max(gop * 2, 120));
         param.eSpsPpsIdStrategy = CONSTANT_ID;
         param.iLoopFilterDisableIdc = 0;
         param.iMultipleThreadIdc = static_cast<unsigned short>(threads);
@@ -517,19 +519,26 @@ public:
         NV_ENC_CONFIG enc_cfg = preset_cfg.presetCfg;
         enc_cfg.version = NV_ENC_CONFIG_VER;
         enc_cfg.profileGUID = NV_ENC_H264_PROFILE_BASELINE_GUID;
-        enc_cfg.gopLength = static_cast<uint32_t>(std::max(gop, 1));
+        enc_cfg.gopLength = static_cast<uint32_t>(std::max(gop * 2, 120));
         enc_cfg.frameIntervalP = 1; // I/P only: zero B-frame reordering latency
 
+        (void)fps;
+        (void)min_bitrate;
         const uint32_t max_br = static_cast<uint32_t>(std::max(max_bitrate, 500000));
-        const uint32_t avg_br = static_cast<uint32_t>(std::clamp((min_bitrate + max_bitrate) / 2, 300000, max_bitrate));
         enc_cfg.rcParams.rateControlMode = NV_ENC_PARAMS_RC_VBR;
-        enc_cfg.rcParams.averageBitRate = avg_br;
-        enc_cfg.rcParams.maxBitRate = max_br;
-        enc_cfg.rcParams.vbvBufferSize = max_br / static_cast<uint32_t>(std::max(fps / 2, 1));
+        enc_cfg.rcParams.averageBitRate = max_br;
+        enc_cfg.rcParams.maxBitRate = max_br * 3 / 2;
+        enc_cfg.rcParams.vbvBufferSize = max_br;
         enc_cfg.rcParams.vbvInitialDelay = enc_cfg.rcParams.vbvBufferSize;
         enc_cfg.rcParams.zeroReorderDelay = 1;
+        enc_cfg.rcParams.enableAQ = 1;
+        enc_cfg.rcParams.aqStrength = 8;
+        enc_cfg.rcParams.enableMaxQP = 1;
+        enc_cfg.rcParams.maxQP = {36, 38, 34};
+        enc_cfg.rcParams.lowDelayKeyFrameScale = 0;
 
         enc_cfg.encodeCodecConfig.h264Config.idrPeriod = enc_cfg.gopLength;
+        enc_cfg.encodeCodecConfig.h264Config.maxNumRefFrames = 1;
         enc_cfg.encodeCodecConfig.h264Config.repeatSPSPPS = 1;
         enc_cfg.encodeCodecConfig.h264Config.disableSPSPPS = 0;
         enc_cfg.encodeCodecConfig.h264Config.outputAUD = 0;
