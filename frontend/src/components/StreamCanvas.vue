@@ -10,7 +10,7 @@
           @pointerdown="onPointerDown"
           @pointermove="onPointerMove"
           @pointerup="onPointerUp"
-          @pointercancel="onPointerUp"
+          @pointercancel="onPointerCancel"
           @wheel.prevent="onWheel"
           @contextmenu.prevent
         />
@@ -154,6 +154,14 @@
         <template v-if="!isToolbarCollapsed">
           <span class="status-label">{{ stream.pcOnline ? 'В сети' : 'Ожидание' }}</span>
 
+          <span
+            v-if="stream.pcOnline && stream.connected"
+            class="hud-metrics"
+            :title="`Приём + отдача: ${liveMetrics.kbpsTotal} КБ/с (~${liveMetrics.mbPerMin} МБ/мин) | Приём: ${liveMetrics.kbpsRx} КБ/с | Отдача: ${liveMetrics.kbpsTx} КБ/с | Сессия: ${liveMetrics.sessionMB} МБ`"
+          >
+            {{ liveMetrics.fps }} FPS · {{ formattedBandwidth }}
+          </span>
+
           <label class="hud-select-wrap" title="Качество видеопотока">
             <select
               class="hud-select"
@@ -265,6 +273,21 @@ const showRemoteCursor = ref(true)
 const remoteCursor = ref({ x: 0.5, y: 0.5, visible: false, css: 'default' })
 const showStreamDiagnostic = ref(false)
 const stats = ref({ rxFrames: 0, rxKeys: 0, decodedFrames: 0, lastError: '' })
+const liveMetrics = ref({
+  fps: 0,
+  kbpsTotal: 0,
+  kbpsRx: 0,
+  kbpsTx: 0,
+  mbPerMin: '0.0',
+  sessionMB: '0.0',
+})
+const formattedBandwidth = computed(() => {
+  const kb = liveMetrics.value.kbpsTotal
+  if (kb >= 1024) {
+    return `${(kb / 1024).toFixed(1)} МБ/с`
+  }
+  return `${kb} КБ/с`
+})
 
 const MOVE_THROTTLE_MS = 8 // ~125 Hz coalescing, leading edge fires immediately
 
@@ -284,10 +307,69 @@ let awaitingKeyframe = false
 let lastKeyframeReqAt = 0
 let diagTimer: ReturnType<typeof setTimeout> | null = null
 let recoveryRetryTimer: ReturnType<typeof setTimeout> | null = null
+let metricsTimer: ReturnType<typeof setInterval> | null = null
+let rxBytesWindow = 0
+let txBytesWindow = 0
+let totalSessionBytes = 0
+let fpsFramesWindow = 0
+let metricsLastAt = performance.now()
 let dragOffsetX = 0
 let dragOffsetY = 0
 let dragMoveHandler: ((e: PointerEvent) => void) | null = null
 let dragEndHandler: ((e: PointerEvent) => void) | null = null
+
+const pressedButtons = new Set<'left' | 'right' | 'middle'>()
+const pressedKeys = new Map<string, number>()
+const pendingMods = new Map<string, number>()
+const DEFERRED_MOD_CODES = new Set(['AltLeft', 'AltRight', 'MetaLeft', 'MetaRight', 'OSLeft', 'OSRight'])
+const MODIFIER_CODES = new Set([
+  'ShiftLeft',
+  'ShiftRight',
+  'ControlLeft',
+  'ControlRight',
+  'AltLeft',
+  'AltRight',
+  'MetaLeft',
+  'MetaRight',
+  'OSLeft',
+  'OSRight',
+  'ContextMenu',
+])
+
+function sendWsJson(payload: Record<string, any>) {
+  if (!ws || ws.readyState !== WebSocket.OPEN) return
+  const raw = JSON.stringify(payload)
+  txBytesWindow += raw.length
+  totalSessionBytes += raw.length
+  ws.send(raw)
+}
+
+function flushPendingMods() {
+  if (pendingMods.size === 0 || !ws || ws.readyState !== WebSocket.OPEN || !stream.pcOnline) return
+  for (const [code, key] of pendingMods) {
+    if (!pressedKeys.has(code)) {
+      pressedKeys.set(code, key)
+      sendWsJson({ type: 'keydown', code, key })
+    }
+  }
+  pendingMods.clear()
+}
+
+function resetMetrics() {
+  rxBytesWindow = 0
+  txBytesWindow = 0
+  totalSessionBytes = 0
+  fpsFramesWindow = 0
+  metricsLastAt = performance.now()
+  liveMetrics.value = {
+    fps: 0,
+    kbpsTotal: 0,
+    kbpsRx: 0,
+    kbpsTx: 0,
+    mbPerMin: '0.0',
+    sessionMB: '0.0',
+  }
+}
 
 function loadToolbarPos(): { x: number; y: number } | null {
   if (typeof localStorage === 'undefined') return null
@@ -374,11 +456,11 @@ function toggleToolbarCollapse() {
 
 function sendStreamProfile() {
   if (!ws || ws.readyState !== WebSocket.OPEN || !stream.pcOnline) return
-  ws.send(JSON.stringify({
+  sendWsJson({
     type: 'set_quality',
     quality: stream.quality,
     fps: stream.fps,
-  }))
+  })
 }
 
 function onQualityChange(e: Event) {
@@ -428,7 +510,7 @@ function requestKeyframe() {
   if (now - lastKeyframeReqAt < 500) return
   if (ws && ws.readyState === WebSocket.OPEN && stream.pcOnline) {
     lastKeyframeReqAt = now
-    ws.send(JSON.stringify({ type: 'request_keyframe' }))
+    sendWsJson({ type: 'request_keyframe' })
   }
 }
 
@@ -442,7 +524,7 @@ function flushPendingMouseMove() {
   lastSentX = x
   lastSentY = y
   lastMoveSentAt = performance.now()
-  ws.send(JSON.stringify({ type: 'mousemove', x, y, sw, sh }))
+  sendWsJson({ type: 'mousemove', x, y, sw, sh })
 }
 
 function sendMouseEvent(type: 'mousemove' | 'mousedown' | 'mouseup', e: MouseEvent, button?: 'left' | 'right' | 'middle') {
@@ -488,7 +570,13 @@ function sendMouseEvent(type: 'mousemove' | 'mousedown' | 'mouseup', e: MouseEve
   if (button) {
     payload.button = button
   }
-  ws.send(JSON.stringify(payload))
+  sendWsJson(payload)
+}
+
+function pointerButtonName(e: PointerEvent): 'left' | 'right' | 'middle' {
+  if (e.button === 2) return 'right'
+  if (e.button === 1) return 'middle'
+  return 'left'
 }
 
 function onPointerDown(e: PointerEvent) {
@@ -497,13 +585,14 @@ function onPointerDown(e: PointerEvent) {
   try {
     ;(e.target as HTMLElement)?.setPointerCapture(e.pointerId)
   } catch {}
-  let button: 'left' | 'right' | 'middle' = 'left'
-  if (e.button === 2) button = 'right'
-  else if (e.button === 1) button = 'middle'
+  flushPendingMods()
+  const button = pointerButtonName(e)
+  pressedButtons.add(button)
   sendMouseEvent('mousedown', e, button)
 }
 
 function onPointerMove(e: PointerEvent) {
+  if (!document.hasFocus() || document.hidden) return
   sendMouseEvent('mousemove', e)
 }
 
@@ -514,38 +603,59 @@ function onPointerUp(e: PointerEvent) {
       ;(e.target as HTMLElement)?.releasePointerCapture(e.pointerId)
     }
   } catch {}
-  let button: 'left' | 'right' | 'middle' = 'left'
-  if (e.button === 2) button = 'right'
-  else if (e.button === 1) button = 'middle'
+  const button = pointerButtonName(e)
+  pressedButtons.delete(button)
   sendMouseEvent('mouseup', e, button)
 }
 
-const MODIFIER_RELEASES: Array<{ code: string; key: number }> = [
-  { code: 'ShiftLeft', key: 16 },
-  { code: 'ShiftRight', key: 16 },
-  { code: 'ControlLeft', key: 17 },
-  { code: 'ControlRight', key: 17 },
-  { code: 'AltLeft', key: 18 },
-  { code: 'AltRight', key: 18 },
-  { code: 'MetaLeft', key: 91 },
-  { code: 'MetaRight', key: 92 },
-  { code: 'ContextMenu', key: 93 },
-]
+function onPointerCancel(e: PointerEvent) {
+  try {
+    if ((e.target as HTMLElement)?.hasPointerCapture(e.pointerId)) {
+      ;(e.target as HTMLElement)?.releasePointerCapture(e.pointerId)
+    }
+  } catch {}
+  if (moveTimer !== null) {
+    clearTimeout(moveTimer)
+    moveTimer = null
+  }
+  pendingMouseMove = null
+  if (ws && ws.readyState === WebSocket.OPEN && stream.pcOnline) {
+    for (const button of pressedButtons) {
+      sendWsJson({ type: 'mouseup', button })
+    }
+  }
+  pressedButtons.clear()
+}
 
 function onWindowBlur() {
+  pendingMods.clear()
+  if (moveTimer !== null) {
+    clearTimeout(moveTimer)
+    moveTimer = null
+  }
+  pendingMouseMove = null
   if (ws && ws.readyState === WebSocket.OPEN && stream.pcOnline) {
-    // Omit X/Y on blur release so remote cursor stays where it was instead of jumping to (0, 0)
-    ws.send(JSON.stringify({ type: 'mouseup', button: 'left' }))
-    ws.send(JSON.stringify({ type: 'mouseup', button: 'right' }))
-    ws.send(JSON.stringify({ type: 'mouseup', button: 'middle' }))
-    for (const mod of MODIFIER_RELEASES) {
-      ws.send(JSON.stringify({ type: 'keyup', code: mod.code, key: mod.key }))
+    for (const button of pressedButtons) {
+      sendWsJson({ type: 'mouseup', button })
     }
+    for (const [code, key] of pressedKeys) {
+      sendWsJson({ type: 'keyup', code, key })
+    }
+  }
+  pressedButtons.clear()
+  pressedKeys.clear()
+}
+
+function onVisibilityChange() {
+  if (document.hidden) {
+    onWindowBlur()
   }
 }
 
 function onWheel(e: WheelEvent) {
   if (!ws || ws.readyState !== WebSocket.OPEN || !stream.pcOnline) return
+  if (!document.hasFocus() || document.hidden) return
+  flushPendingMods()
   const scale = e.deltaMode === 1 ? 40 : e.deltaMode === 2 ? 400 : 1
   const rawY = -e.deltaY * scale
   const rawX = e.deltaX * scale
@@ -554,7 +664,7 @@ function onWheel(e: WheelEvent) {
   let deltaX = Math.round((rawX / 100) * 120)
   if (rawX !== 0 && deltaX === 0) deltaX = rawX > 0 ? 30 : -30
   if (delta !== 0 || deltaX !== 0) {
-    ws.send(JSON.stringify({ type: 'wheel', delta, deltaX }))
+    sendWsJson({ type: 'wheel', delta, deltaX })
   }
 }
 
@@ -581,13 +691,22 @@ function shouldSuppressKey(e: KeyboardEvent): boolean {
 
 function onKeyDown(e: KeyboardEvent) {
   if (!ws || ws.readyState !== WebSocket.OPEN || !stream.pcOnline) return
+  if (!document.hasFocus() || document.hidden) return
 
-  // Ctrl+Shift+V (layout-independent via e.code) → paste local clipboard to remote PC
+  // Ignore OS window-switcher combos before focus leaves the browser window.
+  if ((e.altKey || e.metaKey) && e.code === 'Tab') {
+    e.preventDefault()
+    pendingMods.clear()
+    return
+  }
+
+  // Ctrl+Shift+V (layout-independent via e.code) -> paste local clipboard to remote PC
   if (e.ctrlKey && e.shiftKey && e.code === 'KeyV') {
     e.preventDefault()
+    flushPendingMods()
     navigator.clipboard.readText().then((text) => {
       if (text && ws && ws.readyState === WebSocket.OPEN) {
-        ws.send(JSON.stringify({ type: 'clipboard', text }))
+        sendWsJson({ type: 'clipboard', text })
       }
     }).catch(() => {})
     return
@@ -597,7 +716,18 @@ function onKeyDown(e: KeyboardEvent) {
     e.preventDefault()
   }
 
-  ws.send(JSON.stringify({ type: 'keydown', code: e.code, key: e.keyCode }))
+  // Defer standalone Alt/Win modifier presses until combined with another key/click or cleanly
+  // released while focused, preventing phantom Alt/Menu taps when Alt+Tabbing away.
+  if (DEFERRED_MOD_CODES.has(e.code)) {
+    if (!e.repeat && !pressedKeys.has(e.code)) {
+      pendingMods.set(e.code, e.keyCode)
+    }
+    return
+  }
+
+  flushPendingMods()
+  pressedKeys.set(e.code, e.keyCode)
+  sendWsJson({ type: 'keydown', code: e.code, key: e.keyCode })
 }
 
 function onKeyUp(e: KeyboardEvent) {
@@ -605,7 +735,23 @@ function onKeyUp(e: KeyboardEvent) {
   if (shouldSuppressKey(e)) {
     e.preventDefault()
   }
-  ws.send(JSON.stringify({ type: 'keyup', code: e.code, key: e.keyCode }))
+
+  if (pendingMods.has(e.code)) {
+    const key = pendingMods.get(e.code)!
+    pendingMods.delete(e.code)
+    if (document.hasFocus() && !document.hidden) {
+      sendWsJson({ type: 'keydown', code: e.code, key })
+      sendWsJson({ type: 'keyup', code: e.code, key })
+    }
+    return
+  }
+
+  // Never forward stray modifier keyups (especially ContextMenu VK_APPS) we never pressed.
+  if (MODIFIER_CODES.has(e.code) && !pressedKeys.has(e.code)) {
+    return
+  }
+  pressedKeys.delete(e.code)
+  sendWsJson({ type: 'keyup', code: e.code, key: e.keyCode })
 }
 
 async function toggleFullscreen() {
@@ -639,7 +785,7 @@ function switchMonitor() {
   if (!ws || ws.readyState !== WebSocket.OPEN || !stream.pcOnline) return
   hasKeyframe = false
   awaitingKeyframe = true
-  ws.send(JSON.stringify({ type: 'switch_monitor' }))
+  sendWsJson({ type: 'switch_monitor' })
 }
 
 function returnToLogin() {
@@ -662,6 +808,29 @@ onMounted(async () => {
   window.addEventListener('blur', onWindowBlur)
   window.addEventListener('resize', onViewportResize)
   document.addEventListener('fullscreenchange', onFullscreenChange)
+  document.addEventListener('visibilitychange', onVisibilityChange)
+
+  metricsLastAt = performance.now()
+  metricsTimer = setInterval(() => {
+    const now = performance.now()
+    const dtSec = Math.max(0.2, (now - metricsLastAt) / 1000)
+    const rxKB = Math.round(rxBytesWindow / 1024 / dtSec)
+    const txKB = Math.round(txBytesWindow / 1024 / dtSec)
+    const totalKB = Math.round((rxBytesWindow + txBytesWindow) / 1024 / dtSec)
+    const mbPerMin = (((rxBytesWindow + txBytesWindow) / dtSec) * 60 / (1024 * 1024)).toFixed(1)
+    liveMetrics.value = {
+      fps: Math.round(fpsFramesWindow / dtSec),
+      kbpsTotal: totalKB,
+      kbpsRx: rxKB,
+      kbpsTx: txKB,
+      mbPerMin,
+      sessionMB: (totalSessionBytes / (1024 * 1024)).toFixed(1),
+    }
+    rxBytesWindow = 0
+    txBytesWindow = 0
+    fpsFramesWindow = 0
+    metricsLastAt = now
+  }, 1000)
 
   if (toolbarPos.value) {
     toolbarPos.value = clampToolbarPos(toolbarPos.value.x, toolbarPos.value.y)
@@ -701,6 +870,7 @@ onMounted(async () => {
       output(frame: VideoFrame) {
         consecutiveDecodeErrors = 0
         stats.value.decodedFrames++
+        fpsFramesWindow++
         stats.value.lastError = ''
         showStreamDiagnostic.value = false
         const w = frame.displayWidth || frame.codedWidth
@@ -795,6 +965,8 @@ onMounted(async () => {
     if (unmounted) return
 
     if (typeof event.data === 'string') {
+      rxBytesWindow += event.data.length
+      totalSessionBytes += event.data.length
       try {
         const msg = JSON.parse(event.data)
         if (msg.type === 'pc_status') {
@@ -808,6 +980,7 @@ onMounted(async () => {
           lastVideoW = 0
           lastVideoH = 0
           showStreamDiagnostic.value = false
+          resetMetrics()
           resetDecoder(activeCodec)
           if (msg.online) {
             sendStreamProfile()
@@ -875,6 +1048,8 @@ onMounted(async () => {
     }
 
     if (event.data instanceof ArrayBuffer) {
+      rxBytesWindow += event.data.byteLength
+      totalSessionBytes += event.data.byteLength
       if (!decoder || decoder.state !== 'configured') {
         resetDecoder(activeCodec)
       }
@@ -931,6 +1106,11 @@ onUnmounted(() => {
   window.removeEventListener('blur', onWindowBlur)
   window.removeEventListener('resize', onViewportResize)
   document.removeEventListener('fullscreenchange', onFullscreenChange)
+  document.removeEventListener('visibilitychange', onVisibilityChange)
+  if (metricsTimer !== null) {
+    clearInterval(metricsTimer)
+    metricsTimer = null
+  }
   if (dragMoveHandler) window.removeEventListener('pointermove', dragMoveHandler)
   if (dragEndHandler) {
     window.removeEventListener('pointerup', dragEndHandler)
@@ -1209,6 +1389,17 @@ onUnmounted(() => {
   font-size: 0.75rem;
   color: #a1a1aa;
   font-weight: 500;
+}
+
+.hud-metrics {
+  font-size: 0.72rem;
+  color: #e4e4e7;
+  background: rgba(39, 39, 42, 0.55);
+  border: 1px solid #3f3f46;
+  border-radius: 6px;
+  padding: 0.2rem 0.45rem;
+  font-variant-numeric: tabular-nums;
+  white-space: nowrap;
 }
 
 .btn-monitor {
