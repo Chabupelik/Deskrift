@@ -1,7 +1,9 @@
 package relay
 
 import (
+	"context"
 	"encoding/json"
+	"log"
 	"net/url"
 	"strings"
 	"sync"
@@ -17,8 +19,13 @@ import (
 )
 
 const (
-	chunkSize      = 32 * 1024
-	reconnectDelay = 3 * time.Second
+	reconnectDelay       = 3 * time.Second
+	pingInterval         = 10 * time.Second
+	pongTimeout          = 30 * time.Second
+	writeTimeout         = 10 * time.Second
+	videoQueueCapacity   = 6
+	keyframeCooldown     = 500 * time.Millisecond
+	cursorPollInterval   = 16 * time.Millisecond
 )
 
 const (
@@ -29,14 +36,28 @@ const (
 	StatusStreaming     = "Трансляция активна"
 )
 
-type ControlMessage struct {
-	Type  string `json:"type"`
-	Index int    `json:"index,omitempty"`
-}
-
 type writeMsg struct {
 	msgType int
 	data    []byte
+}
+
+type connSession struct {
+	conn   *websocket.Conn
+	ctx    context.Context
+	cancel context.CancelFunc
+	ctrlCh chan writeMsg
+	vidCh  chan []byte
+}
+
+func (s *connSession) sendCtrl(msgType int, data []byte) {
+	if s == nil {
+		return
+	}
+	select {
+	case s.ctrlCh <- writeMsg{msgType: msgType, data: data}:
+	case <-s.ctx.Done():
+	default:
+	}
 }
 
 type Client struct {
@@ -46,12 +67,20 @@ type Client struct {
 	input             *input.Handler
 	monitors          []monitor.Monitor
 	currentMonitorIdx int
-	conn              *websocket.Conn
+	session           *connSession
+	streamCancel      context.CancelFunc
+	streamGen         uint64
+	lastKeyframeReq   time.Time
 	done              chan struct{}
-	streamCancel      chan struct{}
-	writeCh           chan writeMsg
 	status            string
 	onStatusChange    func(string)
+}
+
+var wsDialer = websocket.Dialer{
+	ReadBufferSize:    64 * 1024,
+	WriteBufferSize:   256 * 1024,
+	HandshakeTimeout:  10 * time.Second,
+	EnableCompression: false,
 }
 
 func New(cfg *config.Config, enc *encoder.Encoder, inp *input.Handler) *Client {
@@ -73,8 +102,6 @@ func New(cfg *config.Config, enc *encoder.Encoder, inp *input.Handler) *Client {
 		currentMonitorIdx: 0,
 		done:              make(chan struct{}),
 		status:            initialStatus,
-		streamCancel:      make(chan struct{}),
-		writeCh:           nil,
 	}
 }
 
@@ -109,11 +136,12 @@ func (c *Client) GetStatus() string {
 func (c *Client) UpdateConfig(newCfg *config.Config) {
 	c.mu.Lock()
 	c.cfg = newCfg
-	conn := c.conn
+	sess := c.session
 	c.mu.Unlock()
 
-	if conn != nil {
-		_ = conn.Close()
+	if sess != nil {
+		sess.cancel()
+		_ = sess.conn.Close()
 	}
 }
 
@@ -142,6 +170,7 @@ func (c *Client) Run() error {
 
 		c.setStatus(StatusConnecting)
 		if err := c.connect(serverURL, pcSecret); err != nil {
+			log.Printf("[relay] connection closed: %v", err)
 			c.setStatus(StatusDisconnected)
 			select {
 			case <-c.done:
@@ -160,20 +189,43 @@ func (c *Client) connect(serverURL, pcSecret string) error {
 		return err
 	}
 
-	conn, _, err := websocket.DefaultDialer.Dial(u.String(), nil)
+	conn, _, err := wsDialer.Dial(u.String(), nil)
 	if err != nil {
 		return err
 	}
 
+	ctx, cancel := context.WithCancel(context.Background())
+	sess := &connSession{
+		conn:   conn,
+		ctx:    ctx,
+		cancel: cancel,
+		ctrlCh: make(chan writeMsg, 64),
+		vidCh:  make(chan []byte, videoQueueCapacity),
+	}
+
+	_ = conn.SetReadDeadline(time.Now().Add(pongTimeout))
+	conn.SetPongHandler(func(string) error {
+		return conn.SetReadDeadline(time.Now().Add(pongTimeout))
+	})
+	conn.SetPingHandler(func(appData string) error {
+		_ = conn.SetReadDeadline(time.Now().Add(pongTimeout))
+		return conn.WriteControl(websocket.PongMessage, []byte(appData), time.Now().Add(writeTimeout))
+	})
+
 	c.mu.Lock()
-	c.conn = conn
-	c.streamCancel = make(chan struct{})
+	c.session = sess
 	c.mu.Unlock()
 
+	// Single writer goroutine for the entire WebSocket lifetime:
+	// strictly prioritizes control/cursor messages over binary video frames.
+	go c.runWriter(sess)
+	go c.runPinger(sess)
+
 	defer func() {
+		cancel()
 		c.mu.Lock()
-		if c.conn == conn {
-			c.conn = nil
+		if c.session == sess {
+			c.session = nil
 		}
 		c.mu.Unlock()
 		_ = conn.Close()
@@ -187,60 +239,119 @@ func (c *Client) connect(serverURL, pcSecret string) error {
 		if err != nil {
 			return err
 		}
+		_ = conn.SetReadDeadline(time.Now().Add(pongTimeout))
 
-		if msgType == websocket.TextMessage {
-			var ctrl ControlMessage
-			if err := json.Unmarshal(msg, &ctrl); err == nil {
-				switch ctrl.Type {
-				case "start_stream":
-					c.startStreaming(conn)
-					continue
-				case "stop_stream":
-					c.stopStreaming()
-					continue
-				case "switch_monitor":
-					c.switchMonitor(-1)
-					continue
-				case "set_monitor":
-					c.switchMonitor(ctrl.Index)
-					continue
-				}
-			}
-			c.input.Handle(msg)
+		if msgType != websocket.TextMessage {
+			continue
+		}
+
+		var ev input.InputEvent
+		if err := json.Unmarshal(msg, &ev); err != nil {
+			continue
+		}
+
+		switch ev.Type {
+		case "start_stream":
+			c.startStreaming(sess)
+		case "stop_stream":
+			c.stopStreaming()
+		case "switch_monitor":
+			c.switchMonitor(-1)
+		case "set_monitor":
+			c.switchMonitor(ev.Index)
+		case "request_keyframe":
+			c.handleKeyframeRequest()
+		default:
+			c.input.HandleEvent(&ev)
 		}
 	}
 }
 
-func (c *Client) sendMonitorInfo(conn *websocket.Conn) {
-	c.mu.Lock()
-	count := len(c.monitors)
-	current := c.currentMonitorIdx
-	wch := c.writeCh
-	c.mu.Unlock()
+func (c *Client) runWriter(sess *connSession) {
+	for {
+		// Always drain control/cursor/ping messages first so input feedback never waits behind video.
+		select {
+		case <-sess.ctx.Done():
+			return
+		case m := <-sess.ctrlCh:
+			_ = sess.conn.SetWriteDeadline(time.Now().Add(writeTimeout))
+			if err := sess.conn.WriteMessage(m.msgType, m.data); err != nil {
+				sess.cancel()
+				_ = sess.conn.Close()
+				return
+			}
+			continue
+		default:
+		}
 
+		select {
+		case <-sess.ctx.Done():
+			return
+		case m := <-sess.ctrlCh:
+			_ = sess.conn.SetWriteDeadline(time.Now().Add(writeTimeout))
+			if err := sess.conn.WriteMessage(m.msgType, m.data); err != nil {
+				sess.cancel()
+				_ = sess.conn.Close()
+				return
+			}
+		case frame := <-sess.vidCh:
+			_ = sess.conn.SetWriteDeadline(time.Now().Add(writeTimeout))
+			if err := sess.conn.WriteMessage(websocket.BinaryMessage, frame); err != nil {
+				sess.cancel()
+				_ = sess.conn.Close()
+				return
+			}
+		}
+	}
+}
+
+func (c *Client) runPinger(sess *connSession) {
+	ticker := time.NewTicker(pingInterval)
+	defer ticker.Stop()
+
+	for {
+		select {
+		case <-sess.ctx.Done():
+			return
+		case <-ticker.C:
+			sess.sendCtrl(websocket.PingMessage, nil)
+		}
+	}
+}
+
+func (c *Client) sendMonitorInfo(sess *connSession, mon monitor.Monitor, count, current int) {
 	msg, err := json.Marshal(map[string]any{
 		"type":    "monitor_info",
 		"count":   count,
 		"current": current + 1,
+		"width":   mon.Width,
+		"height":  mon.Height,
 	})
-	if err != nil || conn == nil {
+	if err == nil {
+		sess.sendCtrl(websocket.TextMessage, msg)
+	}
+}
+
+func (c *Client) sendVideoConfig(sess *connSession, codec string, width, height int) {
+	if codec == "" {
 		return
 	}
-	if wch != nil {
-		select {
-		case wch <- writeMsg{websocket.TextMessage, msg}:
-		default:
-		}
-	} else {
-		_ = conn.WriteMessage(websocket.TextMessage, msg)
+	msg, err := json.Marshal(map[string]any{
+		"type":   "video_config",
+		"codec":  codec,
+		"width":  width,
+		"height": height,
+	})
+	if err == nil {
+		sess.sendCtrl(websocket.TextMessage, msg)
 	}
 }
 
 func (c *Client) switchMonitor(targetIdx int) {
+	mons := monitor.GetAllMonitors()
+
 	c.mu.Lock()
-	if len(c.monitors) == 0 {
-		c.monitors = monitor.GetAllMonitors()
-	}
+	c.monitors = mons
 	if len(c.monitors) == 0 {
 		c.mu.Unlock()
 		return
@@ -251,134 +362,201 @@ func (c *Client) switchMonitor(targetIdx int) {
 		c.currentMonitorIdx = (c.currentMonitorIdx + 1) % len(c.monitors)
 	}
 	activeMon := c.monitors[c.currentMonitorIdx]
-	conn := c.conn
-	isRunning := c.enc.IsRunning()
+	count := len(c.monitors)
+	current := c.currentMonitorIdx
+	sess := c.session
+	isStreaming := c.streamCancel != nil
 	c.mu.Unlock()
 
 	c.input.SetMonitor(activeMon)
-
-	if conn != nil {
-		c.sendMonitorInfo(conn)
+	if sess != nil {
+		c.sendMonitorInfo(sess, activeMon, count, current)
 	}
 
-	if isRunning && conn != nil {
+	if isStreaming && sess != nil {
 		c.stopStreaming()
-		c.startStreaming(conn)
+		c.startStreaming(sess)
 	}
 }
 
-func (c *Client) startStreaming(conn *websocket.Conn) {
+func (c *Client) handleKeyframeRequest() {
 	c.mu.Lock()
-	quality := c.cfg.Quality
-	if len(c.monitors) == 0 {
-		c.monitors = monitor.GetAllMonitors()
+	sess := c.session
+	isStreaming := c.streamCancel != nil
+	now := time.Now()
+	if !isStreaming || sess == nil || now.Sub(c.lastKeyframeReq) < keyframeCooldown {
+		c.mu.Unlock()
+		return
 	}
+	c.lastKeyframeReq = now
+	c.mu.Unlock()
+
+	c.stopStreaming()
+	c.startStreaming(sess)
+}
+
+func (c *Client) startStreaming(sess *connSession) {
+	if sess == nil {
+		return
+	}
+	mons := monitor.GetAllMonitors()
+
+	c.mu.Lock()
+	if c.streamCancel != nil {
+		c.mu.Unlock()
+		return
+	}
+	quality := c.cfg.Quality
+	c.monitors = mons
 	if c.currentMonitorIdx >= len(c.monitors) {
 		c.currentMonitorIdx = 0
 	}
 	activeMon := c.monitors[c.currentMonitorIdx]
+	count := len(c.monitors)
+	current := c.currentMonitorIdx
+
+	streamCtx, streamCancel := context.WithCancel(sess.ctx)
+	c.streamCancel = streamCancel
+	c.streamGen++
 	c.mu.Unlock()
 
 	c.input.SetMonitor(activeMon)
-
-	if c.enc.IsRunning() {
-		return
-	}
-
-	if err := c.enc.StartWithMonitor(quality, activeMon.Index, activeMon.Left, activeMon.Top, activeMon.Width, activeMon.Height); err != nil {
-		return
-	}
-
-	c.mu.Lock()
-	c.streamCancel = make(chan struct{})
-	cancel := c.streamCancel
-	c.mu.Unlock()
-
+	c.sendMonitorInfo(sess, activeMon, count, current)
 	c.setStatus(StatusStreaming)
-	c.sendMonitorInfo(conn)
 
-	// Single writer goroutine — gorilla/websocket forbids concurrent writes
-	writeCh := make(chan writeMsg, 128)
-	c.mu.Lock()
-	c.writeCh = writeCh
-	c.mu.Unlock()
-
-	go func() {
-		for m := range writeCh {
-			if err := conn.WriteMessage(m.msgType, m.data); err != nil {
-				return
-			}
+	// Drain any stale frames left in vidCh from a prior stream session
+	for {
+		select {
+		case <-sess.vidCh:
+		default:
+			goto drained
 		}
-	}()
+	}
+drained:
 
-	// Video frame reader goroutine
+	// Video capture/encoder supervisor goroutine
 	go func() {
-		defer func() {
-			c.enc.Stop()
-			close(writeCh)
-		}()
-		reader := encoder.NewFrameReader(c.enc.Stdout)
-
 		for {
-			select {
-			case <-cancel:
-				return
-			default:
-			}
-
-			frame, err := reader.NextFrame()
-			if err != nil {
+			if streamCtx.Err() != nil {
 				return
 			}
 
 			c.mu.Lock()
-			activeConn := c.conn
+			q := c.cfg.Quality
+			monsNow := monitor.GetAllMonitors()
+			c.monitors = monsNow
+			if c.currentMonitorIdx >= len(c.monitors) {
+				c.currentMonitorIdx = 0
+			}
+			mon := c.monitors[c.currentMonitorIdx]
+			cnt := len(c.monitors)
+			cur := c.currentMonitorIdx
 			c.mu.Unlock()
-			if activeConn == nil {
+
+			if q == "" {
+				q = quality
+			}
+			c.input.SetMonitor(mon)
+			c.sendMonitorInfo(sess, mon, cnt, cur)
+
+			if err := c.enc.StartWithMonitor(q, mon.Index, mon.Left, mon.Top, mon.Width, mon.Height); err != nil {
+				log.Printf("[relay] encoder start error: %v", err)
+				select {
+				case <-streamCtx.Done():
+					return
+				case <-time.After(500 * time.Millisecond):
+					continue
+				}
+			}
+			encGen := c.enc.CurrentGen()
+			sentConfig := false
+			droppingUntilKey := false
+
+			for streamCtx.Err() == nil {
+				frame, err := c.enc.NextFrame()
+				if err != nil {
+					log.Printf("[relay] encoder stream ended: %v", err)
+					break
+				}
+
+				if !sentConfig && frame.Codec != "" {
+					c.sendVideoConfig(sess, frame.Codec, mon.Width, mon.Height)
+					sentConfig = true
+				}
+
+				if !frame.IsKey && droppingUntilKey {
+					continue
+				}
+
+				payload := make([]byte, 1+len(frame.Data))
+				if frame.IsKey {
+					payload[0] = 1
+					// Drain queued stale frames on IDR so latency immediately snaps back to 0.
+					for {
+						select {
+						case <-sess.vidCh:
+						default:
+							goto ready
+						}
+					}
+				ready:
+					droppingUntilKey = false
+				}
+				copy(payload[1:], frame.Data)
+
+				select {
+				case sess.vidCh <- payload:
+				case <-streamCtx.Done():
+					c.enc.StopIfGen(encGen)
+					return
+				default:
+					if frame.IsKey {
+						// Queue full even after drain race — drop one and push keyframe
+						select {
+						case <-sess.vidCh:
+						default:
+						}
+						select {
+						case sess.vidCh <- payload:
+						default:
+						}
+					} else {
+						// Never drop individual P-frames and keep sending later P-frames;
+						// pause until the next IDR keyframe so H.264 reference chain stays intact.
+						droppingUntilKey = true
+					}
+				}
+			}
+
+			c.enc.StopIfGen(encGen)
+			if streamCtx.Err() != nil {
 				return
 			}
-
-			payload := make([]byte, 1+len(frame.Data))
-			if frame.IsKey {
-				payload[0] = 1
-			}
-			copy(payload[1:], frame.Data)
-
 			select {
-			case writeCh <- writeMsg{websocket.BinaryMessage, payload}:
-			case <-cancel:
+			case <-streamCtx.Done():
 				return
+			case <-time.After(300 * time.Millisecond):
 			}
 		}
 	}()
 
-	// Cursor shape polling goroutine — sends only on change, ~20/sec
+	// Cursor shape polling goroutine (~60 Hz, sends over priority ctrlCh)
 	go func() {
-		ticker := time.NewTicker(50 * time.Millisecond)
+		ticker := time.NewTicker(cursorPollInterval)
 		defer ticker.Stop()
 		lastCSS := ""
 		for {
 			select {
-			case <-cancel:
+			case <-streamCtx.Done():
 				return
 			case <-ticker.C:
-				c.mu.Lock()
-				activeConn := c.conn
-				c.mu.Unlock()
-				if activeConn == nil {
-					return
-				}
 				css := cursor.GetCSS()
 				if css == lastCSS {
 					continue
 				}
 				lastCSS = css
 				msg, _ := json.Marshal(map[string]string{"type": "cursor", "css": css})
-				select {
-				case writeCh <- writeMsg{websocket.TextMessage, msg}:
-				case <-cancel:
-					return
-				}
+				sess.sendCtrl(websocket.TextMessage, msg)
 			}
 		}
 	}()
@@ -386,15 +564,13 @@ func (c *Client) startStreaming(conn *websocket.Conn) {
 
 func (c *Client) stopStreaming() {
 	c.mu.Lock()
-	if c.streamCancel != nil {
-		select {
-		case <-c.streamCancel:
-		default:
-			close(c.streamCancel)
-		}
-	}
-	c.writeCh = nil
+	cancel := c.streamCancel
+	c.streamCancel = nil
 	c.mu.Unlock()
+
+	if cancel != nil {
+		cancel()
+	}
 
 	c.enc.Stop()
 	if c.GetStatus() == StatusStreaming {
@@ -403,12 +579,20 @@ func (c *Client) stopStreaming() {
 }
 
 func (c *Client) Stop() {
-	close(c.done)
+	select {
+	case <-c.done:
+	default:
+		close(c.done)
+	}
 	c.stopStreaming()
 
 	c.mu.Lock()
-	if c.conn != nil {
-		_ = c.conn.Close()
-	}
+	sess := c.session
+	c.session = nil
 	c.mu.Unlock()
+
+	if sess != nil {
+		sess.cancel()
+		_ = sess.conn.Close()
+	}
 }

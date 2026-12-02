@@ -1,5 +1,7 @@
 from __future__ import annotations
 
+import hmac
+import ipaddress
 import logging
 from typing import Annotated
 
@@ -24,21 +26,40 @@ logger = logging.getLogger(__name__)
 bearer = HTTPBearer()
 
 
+_TRUSTED_PROXY_NETS = (
+    ipaddress.ip_network("127.0.0.0/8"),
+    ipaddress.ip_network("::1/128"),
+    ipaddress.ip_network("10.0.0.0/8"),
+    ipaddress.ip_network("172.16.0.0/12"),
+    ipaddress.ip_network("192.168.0.0/16"),
+    ipaddress.ip_network("fc00::/7"),
+)
+
+
+def _is_trusted_proxy(host: str) -> bool:
+    try:
+        ip = ipaddress.ip_address(host)
+        return any(ip in net for net in _TRUSTED_PROXY_NETS)
+    except ValueError:
+        return False
+
+
 def get_client_ip(request: HTTPConnection) -> str:
-    cf_ip = request.headers.get("cf-connecting-ip")
-    if cf_ip:
-        return cf_ip.strip()
+    peer_host = request.client.host if request.client and request.client.host else ""
 
-    x_real_ip = request.headers.get("x-real-ip")
-    if x_real_ip:
-        return x_real_ip.strip()
+    # Only trust forwarding headers when the direct TCP connection comes from
+    # a local/private reverse proxy (e.g. host Nginx or Docker bridge).
+    if peer_host and _is_trusted_proxy(peer_host):
+        x_real_ip = request.headers.get("x-real-ip")
+        if x_real_ip:
+            return x_real_ip.strip()
 
-    x_forwarded_for = request.headers.get("x-forwarded-for")
-    if x_forwarded_for:
-        return x_forwarded_for.split(",")[0].strip()
+        x_forwarded_for = request.headers.get("x-forwarded-for")
+        if x_forwarded_for:
+            return x_forwarded_for.split(",")[0].strip()
 
-    if request.client and request.client.host:
-        return request.client.host
+    if peer_host:
+        return peer_host
 
     return "unknown"
 
@@ -57,7 +78,7 @@ async def get_current_user(
             status_code=status.HTTP_401_UNAUTHORIZED, detail="Invalid token"
         )
     settings = get_settings()
-    if telegram_id != settings.allowed_telegram_id:
+    if settings.allowed_telegram_id <= 0 or telegram_id != settings.allowed_telegram_id:
         raise HTTPException(
             status_code=status.HTTP_403_FORBIDDEN, detail="Access denied"
         )
@@ -85,7 +106,7 @@ async def authenticate_ws_browser(
         logger.warning("Browser websocket auth failed: invalid JWT token")
         raise WebSocketException(code=4001, reason="Invalid token")
     settings = get_settings()
-    if telegram_id != settings.allowed_telegram_id:
+    if settings.allowed_telegram_id <= 0 or telegram_id != settings.allowed_telegram_id:
         logger.warning("Browser websocket auth failed: forbidden user %s", telegram_id)
         raise WebSocketException(code=4003, reason="Access denied")
     if await redis.get(f"blacklist:{token}"):
@@ -108,7 +129,7 @@ def verify_ws_pc_token(
     token: str = Query(...),
 ) -> None:
     settings = get_settings()
-    if token != settings.pc_secret:
+    if not settings.pc_secret or not hmac.compare_digest(token, settings.pc_secret):
         logger.warning("PC websocket auth failed: invalid secret")
         raise WebSocketException(code=4001, reason="Invalid secret")
 
@@ -122,9 +143,8 @@ def verify_telegram_webhook_secret(
     ] = None,
 ) -> None:
     settings = get_settings()
-    if (
-        settings.telegram_webhook_secret
-        and x_telegram_bot_api_secret_token != settings.telegram_webhook_secret
+    if not settings.telegram_webhook_secret or not hmac.compare_digest(
+        x_telegram_bot_api_secret_token or "", settings.telegram_webhook_secret
     ):
         raise HTTPException(
             status_code=status.HTTP_403_FORBIDDEN,

@@ -6,33 +6,36 @@ import (
 )
 
 var (
-	user32          = syscall.NewLazyDLL("user32.dll")
+	user32            = syscall.NewLazyDLL("user32.dll")
 	procGetCursorInfo = user32.NewProc("GetCursorInfo")
 	procLoadCursorW   = user32.NewProc("LoadCursorW")
 )
 
-// Standard cursor IDs
 const (
-	idcArrow      = 32512
-	idcIBeam      = 32513
-	idcWait       = 32514
-	idcCross      = 32515
-	idcSizeNWSE   = 32642
-	idcSizeNESW   = 32643
-	idcSizeWE     = 32644
-	idcSizeNS     = 32645
-	idcSizeAll    = 32646
-	idcNo         = 32648
-	idcHand       = 32649
+	cursorShowing = 0x00000001
+
+	idcArrow       = 32512
+	idcIBeam       = 32513
+	idcWait        = 32514
+	idcCross       = 32515
+	idcUpArrow     = 32516
+	idcSizeNWSE    = 32642
+	idcSizeNESW    = 32643
+	idcSizeWE      = 32644
+	idcSizeNS      = 32645
+	idcSizeAll     = 32646
+	idcNo          = 32648
+	idcHand        = 32649
 	idcAppStarting = 32650
+	idcHelp        = 32651
 )
 
 type cursorInfo struct {
-	cbSize uint32
-	flags  uint32
+	cbSize  uint32
+	flags   uint32
 	hCursor uintptr
-	ptX    int32
-	ptY    int32
+	ptX     int32
+	ptY     int32
 }
 
 var stdCursors map[uintptr]string
@@ -47,6 +50,7 @@ func init() {
 		{idcIBeam, "text"},
 		{idcWait, "wait"},
 		{idcCross, "crosshair"},
+		{idcUpArrow, "default"},
 		{idcSizeNWSE, "nwse-resize"},
 		{idcSizeNESW, "nesw-resize"},
 		{idcSizeWE, "ew-resize"},
@@ -55,6 +59,7 @@ func init() {
 		{idcNo, "not-allowed"},
 		{idcHand, "pointer"},
 		{idcAppStarting, "progress"},
+		{idcHelp, "help"},
 	}
 	for _, p := range pairs {
 		h, _, _ := procLoadCursorW.Call(0, p.id)
@@ -68,11 +73,15 @@ func init() {
 func GetCSS() string {
 	var info cursorInfo
 	info.cbSize = uint32(unsafe.Sizeof(info))
-	procGetCursorInfo.Call(uintptr(unsafe.Pointer(&info)))
-
+	ret, _, _ := procGetCursorInfo.Call(uintptr(unsafe.Pointer(&info)))
+	if ret == 0 {
+		return "default"
+	}
+	if info.flags&cursorShowing == 0 {
+		return "none"
+	}
 	if css, ok := stdCursors[info.hCursor]; ok {
 		return css
 	}
-	// Unknown cursor — treat as default
 	return "default"
 }

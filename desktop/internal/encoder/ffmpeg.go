@@ -1,16 +1,19 @@
 package encoder
 
 import (
+	"bytes"
+	"errors"
 	"fmt"
 	"io"
+	"log"
 	"os/exec"
 	"sync"
 	"syscall"
+	"time"
 )
 
 type ProfileParams struct {
 	FPS        int
-	Bitrate    string
 	Maxrate    string
 	Bufsize    string
 	GOP        int
@@ -20,60 +23,126 @@ type ProfileParams struct {
 var qualityProfiles = map[string]ProfileParams{
 	"high": {
 		FPS:     60,
-		Bitrate: "0",
-		Maxrate: "6M",
-		Bufsize: "500K",
-		GOP:     20,
+		Maxrate: "10M",
+		Bufsize: "2M",
+		GOP:     60,
 	},
 	"medium": {
 		FPS:     30,
-		Bitrate: "0",
-		Maxrate: "3M",
-		Bufsize: "300K",
-		GOP:     15,
+		Maxrate: "4M",
+		Bufsize: "1M",
+		GOP:     60,
 	},
 	"low": {
 		FPS:        24,
-		Bitrate:    "0",
-		Maxrate:    "1500K",
-		Bufsize:    "200K",
-		GOP:        12,
+		Maxrate:    "2M",
+		Bufsize:    "500K",
+		GOP:        48,
 		ScaleWidth: 1280,
 	},
 }
 
-func buildDDAArgs(quality string, outputIdx int) []string {
-	p, ok := qualityProfiles[quality]
-	if !ok {
-		p = qualityProfiles["high"]
-	}
-	filter := fmt.Sprintf("ddagrab=output_idx=%d:framerate=%d:draw_mouse=0", outputIdx, p.FPS)
-	if p.ScaleWidth > 0 {
-		filter += fmt.Sprintf(",scale=%d:-2", p.ScaleWidth)
-	}
-	filter += ",format=yuv420p"
-
-	return []string{
-		"-filter_complex", filter,
-		"-c:v", "h264_nvenc",
-		"-preset", "p1", "-tune", "ull", "-zerolatency", "1", "-delay", "0",
-		"-aud", "1", "-forced-idr", "1",
-		"-profile:v", "baseline",
-		"-bf", "0", "-b_ref_mode", "0",
-		"-rc", "vbr", "-cq", "28", "-qmin", "22", "-qmax", "36",
-		"-maxrate", p.Maxrate, "-bufsize", p.Bufsize,
-		"-spatial-aq", "1", "-aq-strength", "8",
-		"-g", fmt.Sprintf("%d", p.GOP),
-		"-fflags", "nobuffer", "-flags", "low_delay", "-flush_packets", "1",
-		"-f", "h264", "pipe:1",
-	}
+type tailBuffer struct {
+	mu  sync.Mutex
+	buf bytes.Buffer
 }
 
-func buildGDIArgs(quality string, offsetX, offsetY, width, height int) []string {
-	p, ok := qualityProfiles[quality]
-	if !ok {
-		p = qualityProfiles["high"]
+func (tb *tailBuffer) Write(p []byte) (int, error) {
+	tb.mu.Lock()
+	defer tb.mu.Unlock()
+	const maxKeep = 4096
+	if tb.buf.Len()+len(p) > maxKeep*2 {
+		cur := tb.buf.Bytes()
+		if len(cur) > maxKeep {
+			cur = cur[len(cur)-maxKeep:]
+		}
+		tb.buf.Reset()
+		tb.buf.Write(cur)
 	}
+	return tb.buf.Write(p)
+}
+
+func (tb *tailBuffer) String() string {
+	tb.mu.Lock()
+	defer tb.mu.Unlock()
+	return tb.buf.String()
+}
+
+func getProfile(quality string) ProfileParams {
+	if p, ok := qualityProfiles[quality]; ok {
+		return p
+	}
+	return qualityProfiles["high"]
+}
+
+func appendCodecArgs(args []string, codec string, p ProfileParams) []string {
+	if codec == "libx264" {
+		return append(args,
+			"-c:v", "libx264",
+			"-preset", "ultrafast",
+			"-tune", "zerolatency",
+			"-profile:v", "baseline",
+			"-bf", "0",
+			"-crf", "24",
+			"-maxrate", p.Maxrate,
+			"-bufsize", p.Bufsize,
+			"-g", fmt.Sprintf("%d", p.GOP),
+			"-avioflags", "direct",
+			"-fflags", "nobuffer",
+			"-flags", "low_delay",
+			"-flush_packets", "1",
+			"-f", "flv", "pipe:1",
+		)
+	}
+
+	return append(args,
+		"-c:v", "h264_nvenc",
+		"-preset", "p1",
+		"-tune", "ull",
+		"-zerolatency", "1",
+		"-delay", "0",
+		"-forced-idr", "1",
+		"-profile:v", "baseline",
+		"-bf", "0",
+		"-b_ref_mode", "0",
+		"-rc", "vbr",
+		"-cq", "25",
+		"-qmin", "18",
+		"-qmax", "34",
+		"-maxrate", p.Maxrate,
+		"-bufsize", p.Bufsize,
+		"-spatial-aq", "1",
+		"-aq-strength", "6",
+		"-g", fmt.Sprintf("%d", p.GOP),
+		"-avioflags", "direct",
+		"-fflags", "nobuffer",
+		"-flags", "low_delay",
+		"-flush_packets", "1",
+		"-f", "flv", "pipe:1",
+	)
+}
+
+func buildDDAArgs(quality string, outputIdx, monitorWidth int, codec string) []string {
+	p := getProfile(quality)
+	filter := fmt.Sprintf("ddagrab=output_idx=%d:framerate=%d:draw_mouse=0:output_fmt=bgra:allow_fallback=1", outputIdx, p.FPS)
+
+	needsScale := p.ScaleWidth > 0 && (monitorWidth <= 0 || monitorWidth > p.ScaleWidth)
+	if needsScale {
+		filter += fmt.Sprintf(",hwdownload,format=bgra,scale=%d:-2:flags=fast_bilinear", p.ScaleWidth)
+		if codec == "libx264" {
+			filter += ",format=yuv420p"
+		}
+	} else if codec == "libx264" {
+		filter += ",hwdownload,format=bgra,format=yuv420p"
+	}
+	// When scaling is not needed and codec is h264_nvenc, keep frames strictly in D3D11 VRAM (zero hwdownload).
+
+	args := []string{"-hide_banner", "-loglevel", "error", "-filter_complex", filter}
+	return appendCodecArgs(args, codec, p)
+}
+
+func buildGDIArgs(quality string, offsetX, offsetY, width, height int, codec string) []string {
+	p := getProfile(quality)
 	if width <= 0 {
 		width = 1920
 	}
@@ -84,56 +153,88 @@ func buildGDIArgs(quality string, offsetX, offsetY, width, height int) []string 
 	height = height &^ 1
 
 	args := []string{
-		"-f", "gdigrab", "-framerate", fmt.Sprintf("%d", p.FPS),
-		"-offset_x", fmt.Sprintf("%d", offsetX), "-offset_y", fmt.Sprintf("%d", offsetY),
+		"-hide_banner", "-loglevel", "error",
+		"-f", "gdigrab",
+		"-draw_mouse", "0",
+		"-framerate", fmt.Sprintf("%d", p.FPS),
+		"-offset_x", fmt.Sprintf("%d", offsetX),
+		"-offset_y", fmt.Sprintf("%d", offsetY),
 		"-video_size", fmt.Sprintf("%dx%d", width, height),
 		"-i", "desktop",
 	}
-	if p.ScaleWidth > 0 {
-		args = append(args, "-vf", fmt.Sprintf("scale=%d:-2", p.ScaleWidth))
+
+	if p.ScaleWidth > 0 && width > p.ScaleWidth {
+		args = append(args, "-vf", fmt.Sprintf("scale=%d:-2:flags=fast_bilinear,format=yuv420p", p.ScaleWidth))
+	} else {
+		args = append(args, "-vf", "format=yuv420p")
 	}
-	args = append(args,
-		"-c:v", "h264_nvenc",
-		"-preset", "p1", "-tune", "ull", "-zerolatency", "1", "-delay", "0",
-		"-aud", "1", "-forced-idr", "1",
-		"-profile:v", "baseline",
-		"-bf", "0", "-b_ref_mode", "0",
-		"-rc", "vbr", "-cq", "28", "-qmin", "22", "-qmax", "36",
-		"-maxrate", p.Maxrate, "-bufsize", p.Bufsize,
-		"-spatial-aq", "1", "-aq-strength", "8",
-		"-g", fmt.Sprintf("%d", p.GOP),
-		"-fflags", "nobuffer", "-flags", "low_delay", "-flush_packets", "1",
-		"-f", "h264", "pipe:1",
-	)
-	return args
+
+	return appendCodecArgs(args, codec, p)
 }
 
 type Encoder struct {
-	mu      sync.Mutex
-	cmd     *exec.Cmd
-	Stdout  io.ReadCloser
-	running bool
+	mu         sync.Mutex
+	cmd        *exec.Cmd
+	Stdout     io.ReadCloser
+	reader     *FrameReader
+	firstFrame *Frame
+	running    bool
+	gen        uint64
 }
 
 func New() *Encoder {
 	return &Encoder{}
 }
 
-func (e *Encoder) spawn(args []string) (*exec.Cmd, io.ReadCloser, error) {
+func (e *Encoder) spawnAndProbe(name string, args []string) (*exec.Cmd, io.ReadCloser, *FrameReader, *Frame, error) {
 	cmd := exec.Command("ffmpeg", args...)
 	cmd.SysProcAttr = &syscall.SysProcAttr{HideWindow: true}
 
 	stdout, err := cmd.StdoutPipe()
 	if err != nil {
-		return nil, nil, err
+		return nil, nil, nil, nil, err
 	}
+	stderr := &tailBuffer{}
+	cmd.Stderr = stderr
 
 	if err := cmd.Start(); err != nil {
 		_ = stdout.Close()
-		return nil, nil, err
+		return nil, nil, nil, nil, err
 	}
 
-	return cmd, stdout, nil
+	reader := NewFrameReader(stdout)
+	type probeResult struct {
+		frame *Frame
+		err   error
+	}
+	ch := make(chan probeResult, 1)
+	go func() {
+		f, fErr := reader.NextFrame()
+		ch <- probeResult{frame: f, err: fErr}
+	}()
+
+	select {
+	case res := <-ch:
+		if res.err == nil && res.frame != nil {
+			return cmd, stdout, reader, res.frame, nil
+		}
+		_ = stdout.Close()
+		if cmd.Process != nil {
+			_ = cmd.Process.Kill()
+		}
+		_ = cmd.Wait()
+		log.Printf("[encoder] %s probe failed: %v (stderr: %s)", name, res.err, stderr.String())
+		return nil, nil, nil, nil, fmt.Errorf("%s failed: %w", name, res.err)
+	case <-time.After(2500 * time.Millisecond):
+		_ = stdout.Close()
+		if cmd.Process != nil {
+			_ = cmd.Process.Kill()
+		}
+		_ = cmd.Wait()
+		<-ch
+		log.Printf("[encoder] %s probe timeout (stderr: %s)", name, stderr.String())
+		return nil, nil, nil, nil, fmt.Errorf("%s probe timeout", name)
+	}
 }
 
 func (e *Encoder) StartWithMonitor(quality string, outputIdx, offsetX, offsetY, width, height int) error {
@@ -144,63 +245,101 @@ func (e *Encoder) StartWithMonitor(quality string, outputIdx, offsetX, offsetY, 
 		return nil
 	}
 
-	ddaArgs := buildDDAArgs(quality, outputIdx)
-	cmd, stdout, err := e.spawn(ddaArgs)
-	if err == nil {
-		hProc, openErr := syscall.OpenProcess(syscall.SYNCHRONIZE, false, uint32(cmd.Process.Pid))
-		if openErr == nil {
-			res, _ := syscall.WaitForSingleObject(hProc, 400)
-			_ = syscall.CloseHandle(hProc)
-			if res == syscall.WAIT_TIMEOUT {
-				e.cmd = cmd
-				e.Stdout = stdout
-				e.running = true
-				return nil
-			}
-		}
-		_ = stdout.Close()
-		if cmd.Process != nil {
-			_ = cmd.Process.Kill()
-			_ = cmd.Wait()
-		}
+	candidates := []struct {
+		name string
+		args []string
+	}{
+		{"ddagrab+nvenc", buildDDAArgs(quality, outputIdx, width, "h264_nvenc")},
+		{"gdigrab+nvenc", buildGDIArgs(quality, offsetX, offsetY, width, height, "h264_nvenc")},
+		{"ddagrab+libx264", buildDDAArgs(quality, outputIdx, width, "libx264")},
+		{"gdigrab+libx264", buildGDIArgs(quality, offsetX, offsetY, width, height, "libx264")},
 	}
 
-	gdiArgs := buildGDIArgs(quality, offsetX, offsetY, width, height)
-	cmd, stdout, err = e.spawn(gdiArgs)
-	if err != nil {
-		return err
+	var lastErr error
+	for _, cand := range candidates {
+		cmd, stdout, reader, firstFrame, err := e.spawnAndProbe(cand.name, cand.args)
+		if err == nil {
+			log.Printf("[encoder] started pipeline: %s (%dx%d quality=%s)", cand.name, width, height, quality)
+			e.cmd = cmd
+			e.Stdout = stdout
+			e.reader = reader
+			e.firstFrame = firstFrame
+			e.running = true
+			e.gen++
+			return nil
+		}
+		lastErr = err
 	}
 
-	e.cmd = cmd
-	e.Stdout = stdout
-	e.running = true
-	return nil
+	if lastErr == nil {
+		lastErr = errors.New("no video encoder pipeline succeeded")
+	}
+	return lastErr
 }
 
 func (e *Encoder) Start(quality string) error {
 	return e.StartWithMonitor(quality, 0, 0, 0, 1920, 1080)
 }
 
+func (e *Encoder) CurrentGen() uint64 {
+	e.mu.Lock()
+	defer e.mu.Unlock()
+	return e.gen
+}
+
+func (e *Encoder) NextFrame() (*Frame, error) {
+	e.mu.Lock()
+	if !e.running || e.reader == nil {
+		e.mu.Unlock()
+		return nil, io.EOF
+	}
+	if e.firstFrame != nil {
+		f := e.firstFrame
+		e.firstFrame = nil
+		e.mu.Unlock()
+		return f, nil
+	}
+	reader := e.reader
+	e.mu.Unlock()
+
+	return reader.NextFrame()
+}
+
+func (e *Encoder) StopIfGen(gen uint64) {
+	e.mu.Lock()
+	if !e.running || e.gen != gen {
+		e.mu.Unlock()
+		return
+	}
+	e.stopLocked()
+	e.mu.Unlock()
+}
+
 func (e *Encoder) Stop() {
 	e.mu.Lock()
 	defer e.mu.Unlock()
-
 	if !e.running {
 		return
 	}
+	e.stopLocked()
+}
 
+func (e *Encoder) stopLocked() {
 	if e.cmd != nil && e.cmd.Process != nil {
 		_ = e.cmd.Process.Kill()
-		_ = e.cmd.Wait()
 	}
-
 	if e.Stdout != nil {
 		_ = e.Stdout.Close()
+	}
+	if e.cmd != nil {
+		_ = e.cmd.Wait()
 	}
 
 	e.running = false
 	e.cmd = nil
 	e.Stdout = nil
+	e.reader = nil
+	e.firstFrame = nil
 }
 
 func (e *Encoder) IsRunning() bool {

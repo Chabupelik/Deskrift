@@ -12,6 +12,8 @@ logger = logging.getLogger(__name__)
 
 def create_jwt(telegram_id: int) -> str:
     settings = get_settings()
+    if not settings.jwt_secret:
+        raise ValueError("JWT_SECRET must be configured")
     payload = {
         "sub": str(telegram_id),
         "exp": datetime.now(UTC) + timedelta(minutes=settings.jwt_expire_minutes),
@@ -21,6 +23,8 @@ def create_jwt(telegram_id: int) -> str:
 
 def decode_jwt(token: str) -> int | None:
     settings = get_settings()
+    if not settings.jwt_secret:
+        return None
     try:
         payload = jwt.decode(token, settings.jwt_secret, algorithms=["HS256"])
         return int(payload["sub"])

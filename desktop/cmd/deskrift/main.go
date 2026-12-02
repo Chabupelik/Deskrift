@@ -7,11 +7,14 @@ import (
 	"deskrift/internal/config"
 	"deskrift/internal/encoder"
 	"deskrift/internal/input"
+	"deskrift/internal/monitor"
 	"deskrift/internal/relay"
 	"deskrift/internal/ui"
 )
 
 func main() {
+	monitor.EnableDPIAwareness()
+
 	trayFlag := flag.Bool("tray", false, "Start minimized to system tray")
 	flag.Parse()
 

@@ -56,9 +56,10 @@ async def login_status_events(
     async def generator() -> AsyncGenerator[str, None]:
         try:
             redis = auth_service.redis
-            deadline = asyncio.get_event_loop().time() + 125  # slightly over 120 s TTL
+            loop = asyncio.get_running_loop()
+            deadline = loop.time() + 125  # slightly over 120 s TTL
 
-            while asyncio.get_event_loop().time() < deadline:
+            while loop.time() < deadline:
                 raw = await redis.get(f"login_request:{login_id}")
 
                 if raw is None:

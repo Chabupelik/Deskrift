@@ -6,6 +6,7 @@
         class="stream-canvas"
         width="1920"
         height="1080"
+        :style="{ '--video-ar': String(videoAspectRatio) }"
         @pointerdown="onPointerDown"
         @pointermove="onPointerMove"
         @pointerup="onPointerUp"
@@ -99,6 +100,18 @@
           </svg>
           <span>Монитор {{ currentMonitorNumber }} / {{ monitorCount }}</span>
         </button>
+        <button class="btn-monitor" @click="toggleFullscreen" :title="isFullscreen ? 'Выйти из полноэкранного режима' : 'На весь экран'">
+          <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round">
+            <polyline v-if="!isFullscreen" points="15 3 21 3 21 9"/>
+            <polyline v-if="!isFullscreen" points="9 21 3 21 3 15"/>
+            <line v-if="!isFullscreen" x1="21" y1="3" x2="14" y2="10"/>
+            <line v-if="!isFullscreen" x1="3" y1="21" x2="10" y2="14"/>
+            <polyline v-else points="4 14 10 14 10 20"/>
+            <polyline v-if="isFullscreen" points="20 10 14 10 14 4"/>
+            <line v-if="isFullscreen" x1="14" y1="10" x2="21" y2="3"/>
+            <line v-if="isFullscreen" x1="3" y1="21" x2="10" y2="14"/>
+          </svg>
+        </button>
         <button class="btn-exit" @click="returnToLogin" title="Завершить сессию">
           <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round">
             <line x1="18" y1="6" x2="6" y2="18"/>
@@ -127,20 +140,33 @@ const isDisconnected = ref(false)
 const currentMonitorNumber = ref(1)
 const monitorCount = ref(1)
 const isToolbarVisible = ref(false)
+const isFullscreen = ref(false)
+const videoAspectRatio = ref(16 / 9)
+
+const MOVE_THROTTLE_MS = 8 // ~125 Hz coalescing, leading edge fires immediately
 
 let ws: WebSocket | null = null
 let decoder: any = null
+let activeCodec = 'avc1.42c02a'
+let unmounted = false
 let lastSentX = -1
 let lastSentY = -1
-let mouseRafId = 0
-let pendingMouseMove: { x: number; y: number } | null = null
+let lastMoveSentAt = 0
+let moveTimer: ReturnType<typeof setTimeout> | null = null
+let pendingMouseMove: { x: number; y: number; sw: number; sh: number } | null = null
 let hasKeyframe = false
+let awaitingKeyframe = false
+let lastKeyframeReqAt = 0
 
 async function getSupportedH264Codec(): Promise<string> {
   const candidates = [
-    'avc1.42002a',
+    'avc1.42c033', // Constrained Baseline 5.1 (up to 4K)
+    'avc1.42e033',
+    'avc1.420033',
+    'avc1.42c02a', // Constrained Baseline 4.2 (1080p60)
     'avc1.42e02a',
-    'avc1.42001f',
+    'avc1.42002a',
+    'avc1.42001f', // Baseline 3.1
     'avc1.42e01f',
   ]
   if (typeof VideoDecoder !== 'undefined' && 'isConfigSupported' in VideoDecoder) {
@@ -157,7 +183,29 @@ async function getSupportedH264Codec(): Promise<string> {
       } catch {}
     }
   }
-  return 'avc1.42002a'
+  return 'avc1.42c02a'
+}
+
+function requestKeyframe() {
+  const now = performance.now()
+  if (now - lastKeyframeReqAt < 500) return
+  if (ws && ws.readyState === WebSocket.OPEN && stream.pcOnline) {
+    lastKeyframeReqAt = now
+    ws.send(JSON.stringify({ type: 'request_keyframe' }))
+  }
+}
+
+function flushPendingMouseMove() {
+  if (!pendingMouseMove || !ws || ws.readyState !== WebSocket.OPEN || !stream.pcOnline) {
+    pendingMouseMove = null
+    return
+  }
+  const { x, y, sw, sh } = pendingMouseMove
+  pendingMouseMove = null
+  lastSentX = x
+  lastSentY = y
+  lastMoveSentAt = performance.now()
+  ws.send(JSON.stringify({ type: 'mousemove', x, y, sw, sh }))
 }
 
 function sendMouseEvent(type: 'mousemove' | 'mousedown' | 'mouseup', e: MouseEvent, button?: 'left' | 'right' | 'middle') {
@@ -170,31 +218,36 @@ function sendMouseEvent(type: 'mousemove' | 'mousedown' | 'mouseup', e: MouseEve
 
   const xRatio = Math.max(0, Math.min(1, (e.clientX - rect.left) / rect.width))
   const yRatio = Math.max(0, Math.min(1, (e.clientY - rect.top) / rect.height))
-  const x = Math.round(xRatio * canvas.width)
-  const y = Math.round(yRatio * canvas.height)
+  const sw = canvas.width
+  const sh = canvas.height
+  const x = Math.round(xRatio * sw)
+  const y = Math.round(yRatio * sh)
 
   if (type === 'mousemove') {
     if (x === lastSentX && y === lastSentY) return
-    pendingMouseMove = { x, y }
-    if (!mouseRafId) {
-      mouseRafId = requestAnimationFrame(() => {
-        mouseRafId = 0
-        if (pendingMouseMove && ws && ws.readyState === WebSocket.OPEN && stream.pcOnline) {
-          lastSentX = pendingMouseMove.x
-          lastSentY = pendingMouseMove.y
-          ws.send(JSON.stringify({ type: 'mousemove', x: lastSentX, y: lastSentY }))
-          pendingMouseMove = null
-        }
-      })
+    pendingMouseMove = { x, y, sw, sh }
+    const elapsed = performance.now() - lastMoveSentAt
+    if (elapsed >= MOVE_THROTTLE_MS && moveTimer === null) {
+      flushPendingMouseMove()
+    } else if (moveTimer === null) {
+      moveTimer = setTimeout(() => {
+        moveTimer = null
+        flushPendingMouseMove()
+      }, Math.max(1, MOVE_THROTTLE_MS - elapsed))
     }
     return
   }
 
+  if (moveTimer !== null) {
+    clearTimeout(moveTimer)
+    moveTimer = null
+  }
   pendingMouseMove = null
   lastSentX = x
   lastSentY = y
+  lastMoveSentAt = performance.now()
 
-  const payload: Record<string, any> = { type, x, y }
+  const payload: Record<string, any> = { type, x, y, sw, sh }
   if (button) {
     payload.button = button
   }
@@ -205,7 +258,7 @@ function onPointerDown(e: PointerEvent) {
   e.preventDefault()
   containerRef.value?.focus()
   try {
-    (e.target as HTMLElement)?.setPointerCapture(e.pointerId)
+    ;(e.target as HTMLElement)?.setPointerCapture(e.pointerId)
   } catch {}
   let button: 'left' | 'right' | 'middle' = 'left'
   if (e.button === 2) button = 'right'
@@ -221,7 +274,7 @@ function onPointerUp(e: PointerEvent) {
   e.preventDefault()
   try {
     if ((e.target as HTMLElement)?.hasPointerCapture(e.pointerId)) {
-      (e.target as HTMLElement)?.releasePointerCapture(e.pointerId)
+      ;(e.target as HTMLElement)?.releasePointerCapture(e.pointerId)
     }
   } catch {}
   let button: 'left' | 'right' | 'middle' = 'left'
@@ -230,35 +283,70 @@ function onPointerUp(e: PointerEvent) {
   sendMouseEvent('mouseup', e, button)
 }
 
-// Common modifier keyCodes to release on blur so nothing gets stuck on remote
-const MODIFIER_KEYCODES = [16, 17, 18, 91, 92, 93] // Shift, Ctrl, Alt, LWin, RWin, Menu
+const MODIFIER_RELEASES: Array<{ code: string; key: number }> = [
+  { code: 'ShiftLeft', key: 16 },
+  { code: 'ShiftRight', key: 16 },
+  { code: 'ControlLeft', key: 17 },
+  { code: 'ControlRight', key: 17 },
+  { code: 'AltLeft', key: 18 },
+  { code: 'AltRight', key: 18 },
+  { code: 'MetaLeft', key: 91 },
+  { code: 'MetaRight', key: 92 },
+  { code: 'ContextMenu', key: 93 },
+]
 
 function onWindowBlur() {
   if (ws && ws.readyState === WebSocket.OPEN && stream.pcOnline) {
+    // Omit X/Y on blur release so remote cursor stays where it was instead of jumping to (0, 0)
     ws.send(JSON.stringify({ type: 'mouseup', button: 'left' }))
     ws.send(JSON.stringify({ type: 'mouseup', button: 'right' }))
     ws.send(JSON.stringify({ type: 'mouseup', button: 'middle' }))
-    // Release all modifier keys so nothing sticks on remote
-    for (const key of MODIFIER_KEYCODES) {
-      ws.send(JSON.stringify({ type: 'keyup', key }))
+    for (const mod of MODIFIER_RELEASES) {
+      ws.send(JSON.stringify({ type: 'keyup', code: mod.code, key: mod.key }))
     }
   }
 }
 
 function onWheel(e: WheelEvent) {
   if (!ws || ws.readyState !== WebSocket.OPEN || !stream.pcOnline) return
-  const delta = e.deltaY < 0 ? 120 : -120
-  ws.send(JSON.stringify({ type: 'wheel', delta }))
+  const scale = e.deltaMode === 1 ? 40 : e.deltaMode === 2 ? 400 : 1
+  const rawY = -e.deltaY * scale
+  const rawX = e.deltaX * scale
+  let delta = Math.round((rawY / 100) * 120)
+  if (rawY !== 0 && delta === 0) delta = rawY > 0 ? 30 : -30
+  let deltaX = Math.round((rawX / 100) * 120)
+  if (rawX !== 0 && deltaX === 0) deltaX = rawX > 0 ? 30 : -30
+  if (delta !== 0 || deltaX !== 0) {
+    ws.send(JSON.stringify({ type: 'wheel', delta, deltaX }))
+  }
 }
 
-// Keys that must be suppressed at browser level to avoid browser UI interference
-const SUPPRESS_KEYS = new Set(['Alt', 'Meta', 'Tab'])
+const SUPPRESS_CODES = new Set([
+  'AltLeft',
+  'AltRight',
+  'MetaLeft',
+  'MetaRight',
+  'OSLeft',
+  'OSRight',
+  'Tab',
+  'ContextMenu',
+])
+
+function shouldSuppressKey(e: KeyboardEvent): boolean {
+  if (SUPPRESS_CODES.has(e.code) || /^F\d{1,2}$/.test(e.code)) {
+    return true
+  }
+  if (e.ctrlKey && (e.code === 'KeyW' || e.code === 'KeyT' || e.code === 'KeyN' || e.code === 'KeyR' || e.code === 'KeyL')) {
+    return true
+  }
+  return false
+}
 
 function onKeyDown(e: KeyboardEvent) {
   if (!ws || ws.readyState !== WebSocket.OPEN || !stream.pcOnline) return
 
-  // Ctrl+Shift+V → send local clipboard text to remote PC (explicit bridge)
-  if (e.ctrlKey && e.shiftKey && e.key === 'V') {
+  // Ctrl+Shift+V (layout-independent via e.code) → paste local clipboard to remote PC
+  if (e.ctrlKey && e.shiftKey && e.code === 'KeyV') {
     e.preventDefault()
     navigator.clipboard.readText().then((text) => {
       if (text && ws && ws.readyState === WebSocket.OPEN) {
@@ -268,32 +356,52 @@ function onKeyDown(e: KeyboardEvent) {
     return
   }
 
-  // Suppress browser-level behavior for special keys
-  if (SUPPRESS_KEYS.has(e.key) || e.key.startsWith('F')) {
+  if (shouldSuppressKey(e)) {
     e.preventDefault()
   }
 
-  ws.send(JSON.stringify({ type: 'keydown', key: e.keyCode }))
-
-  // Win/Meta: browser loses focus on keyup so it never arrives → send keyup immediately
-  // to prevent key from getting stuck on remote PC
-  if (e.key === 'Meta') {
-    ws.send(JSON.stringify({ type: 'keyup', key: e.keyCode }))
-  }
+  ws.send(JSON.stringify({ type: 'keydown', code: e.code, key: e.keyCode }))
 }
 
 function onKeyUp(e: KeyboardEvent) {
   if (!ws || ws.readyState !== WebSocket.OPEN || !stream.pcOnline) return
-  // Prevent Alt from activating browser menu/tab switching on keyup
-  if (SUPPRESS_KEYS.has(e.key) || e.key.startsWith('F')) {
+  if (shouldSuppressKey(e)) {
     e.preventDefault()
   }
-  ws.send(JSON.stringify({ type: 'keyup', key: e.keyCode }))
+  ws.send(JSON.stringify({ type: 'keyup', code: e.code, key: e.keyCode }))
+}
+
+async function toggleFullscreen() {
+  const el = containerRef.value
+  if (!el) return
+  try {
+    if (!document.fullscreenElement) {
+      await el.requestFullscreen()
+      const navAny = navigator as any
+      if (navAny.keyboard && typeof navAny.keyboard.lock === 'function') {
+        await navAny.keyboard.lock().catch(() => {})
+      }
+    } else {
+      await document.exitFullscreen()
+    }
+  } catch {}
+}
+
+function onFullscreenChange() {
+  isFullscreen.value = !!document.fullscreenElement
+  if (!isFullscreen.value) {
+    const navAny = navigator as any
+    if (navAny.keyboard && typeof navAny.keyboard.unlock === 'function') {
+      try { navAny.keyboard.unlock() } catch {}
+    }
+  }
+  containerRef.value?.focus()
 }
 
 function switchMonitor() {
   if (!ws || ws.readyState !== WebSocket.OPEN || !stream.pcOnline) return
   hasKeyframe = false
+  awaitingKeyframe = true
   ws.send(JSON.stringify({ type: 'switch_monitor' }))
 }
 
@@ -315,66 +423,132 @@ onMounted(async () => {
   }
 
   window.addEventListener('blur', onWindowBlur)
+  document.addEventListener('fullscreenchange', onFullscreenChange)
 
   const canvas = canvasRef.value!
-  const ctx = canvas.getContext('2d', { alpha: false })!
+  const ctx = (canvas.getContext('2d', { alpha: false, desynchronized: true }) ||
+    canvas.getContext('2d', { alpha: false }))!
 
-  const codec = await getSupportedH264Codec()
+  activeCodec = await getSupportedH264Codec()
+  if (unmounted) return
 
-  function makeDecoder() {
-    const d = new VideoDecoder({
-      output(frame) {
+  function makeDecoder(codecStr: string) {
+    const d: any = new VideoDecoder({
+      output(frame: VideoFrame) {
+        const w = frame.displayWidth || frame.codedWidth
+        const h = frame.displayHeight || frame.codedHeight
+        if (w > 0 && h > 0) {
+          if (canvas.width !== w || canvas.height !== h) {
+            canvas.width = w
+            canvas.height = h
+            stream.remoteWidth = w
+            stream.remoteHeight = h
+            videoAspectRatio.value = w / h
+          }
+        }
         ctx.drawImage(frame, 0, 0, canvas.width, canvas.height)
         frame.close()
       },
-      error(e) {
+      error(e: DOMException) {
         console.error('WebCodecs VideoDecoder error:', e)
+        if (unmounted || decoder !== d) return
+        hasKeyframe = false
+        awaitingKeyframe = true
+        try { d.close() } catch {}
+        decoder = makeDecoder(activeCodec)
+        requestKeyframe()
       },
     })
     d.configure({
-      codec,
+      codec: codecStr,
       hardwareAcceleration: 'prefer-hardware',
       optimizeForLatency: true,
     })
     return d
   }
 
-  decoder = makeDecoder()
+  function resetDecoder(codecStr = activeCodec) {
+    hasKeyframe = false
+    awaitingKeyframe = true
+    if (decoder) {
+      try { decoder.close() } catch {}
+    }
+    decoder = makeDecoder(codecStr)
+  }
+
+  decoder = makeDecoder(activeCodec)
 
   const protocol = window.location.protocol === 'https:' ? 'wss:' : 'ws:'
   const wsUrl = `${protocol}//${window.location.host}/ws/browser?token=${encodeURIComponent(auth.token)}`
 
-  ws = new WebSocket(wsUrl)
-  ws.binaryType = 'arraybuffer'
+  const socket = new WebSocket(wsUrl)
+  socket.binaryType = 'arraybuffer'
+  ws = socket
 
-  ws.onopen = () => {
+  socket.onopen = () => {
+    if (unmounted) {
+      socket.close()
+      return
+    }
     stream.connected = true
     isDisconnected.value = false
   }
 
-  ws.onclose = () => {
+  socket.onclose = (ev) => {
+    if (unmounted) return
+    stream.connected = false
+    stream.pcOnline = false
+    isDisconnected.value = true
+    hasKeyframe = false
+    // Backend revokes single-use WS token on disconnect; clear stale local token
+    // so reloading doesn't loop back to /stream with an invalid token.
+    if (ev.code === 4001 || ev.code === 4003 || auth.token) {
+      auth.logout()
+    }
+  }
+
+  socket.onerror = () => {
+    if (unmounted) return
     stream.connected = false
     stream.pcOnline = false
     isDisconnected.value = true
     hasKeyframe = false
   }
 
-  ws.onerror = () => {
-    stream.connected = false
-    stream.pcOnline = false
-    isDisconnected.value = true
-    hasKeyframe = false
-  }
+  socket.onmessage = (event) => {
+    if (unmounted) return
 
-  ws.onmessage = (event) => {
     if (typeof event.data === 'string') {
       try {
         const msg = JSON.parse(event.data)
         if (msg.type === 'pc_status') {
           stream.pcOnline = !!msg.online
+          if (!msg.online) {
+            hasKeyframe = false
+          }
         } else if (msg.type === 'monitor_info') {
           if (typeof msg.current === 'number') currentMonitorNumber.value = msg.current
           if (typeof msg.count === 'number') monitorCount.value = msg.count
+          if (typeof msg.width === 'number' && typeof msg.height === 'number' && msg.width > 0 && msg.height > 0) {
+            stream.remoteWidth = msg.width
+            stream.remoteHeight = msg.height
+            videoAspectRatio.value = msg.width / msg.height
+          }
+        } else if (msg.type === 'video_config' && typeof msg.codec === 'string' && msg.codec) {
+          const targetCodec = msg.codec
+          if (targetCodec !== activeCodec && typeof VideoDecoder !== 'undefined' && 'isConfigSupported' in VideoDecoder) {
+            ;(VideoDecoder as any).isConfigSupported({
+              codec: targetCodec,
+              hardwareAcceleration: 'prefer-hardware',
+              optimizeForLatency: true,
+            }).then((sup: any) => {
+              if (!unmounted && sup && sup.supported && targetCodec !== activeCodec) {
+                activeCodec = targetCodec
+                resetDecoder(activeCodec)
+                requestKeyframe()
+              }
+            }).catch(() => {})
+          }
         } else if (msg.type === 'cursor' && msg.css && canvas) {
           canvas.style.cursor = msg.css
         }
@@ -384,31 +558,38 @@ onMounted(async () => {
       return
     }
 
-    if (event.data instanceof ArrayBuffer && decoder && decoder.state === 'configured') {
+    if (event.data instanceof ArrayBuffer) {
+      if (!decoder || decoder.state !== 'configured') {
+        resetDecoder(activeCodec)
+      }
       try {
         const u8 = new Uint8Array(event.data)
         if (u8.length < 2) return
 
         const isKey = u8[0] === 1
 
-        // If decoder queue is piling up, flush it and wait for next keyframe
-        if (decoder.decodeQueueSize > 4) {
-          try { decoder.close() } catch {}
-          decoder = makeDecoder()
-          hasKeyframe = false
+        // Never drop an isolated P-frame while keeping the decoder alive (corrupts H.264 chain).
+        // On queue buildup: if a keyframe arrives, reset decoder cleanly and decode it now;
+        // otherwise enter awaitingKeyframe state until the next IDR arrives.
+        if (decoder.decodeQueueSize > 3) {
+          if (isKey) {
+            resetDecoder(activeCodec)
+          } else {
+            if (!awaitingKeyframe) {
+              resetDecoder(activeCodec)
+              requestKeyframe()
+            }
+            return
+          }
         }
 
-        if (!hasKeyframe) {
+        if (!hasKeyframe || awaitingKeyframe) {
           if (!isKey) return
           hasKeyframe = true
+          awaitingKeyframe = false
         }
 
-        // Drop non-key frames if still lagging
-        if (decoder.decodeQueueSize > 2 && !isKey) {
-          return
-        }
-
-        const chunkData = event.data.slice(1)
+        const chunkData = new Uint8Array(event.data, 1)
         const chunk = new EncodedVideoChunk({
           type: isKey ? 'key' : 'delta',
           timestamp: performance.now() * 1000,
@@ -417,16 +598,20 @@ onMounted(async () => {
         decoder.decode(chunk)
       } catch (err) {
         console.error('Decode error:', err)
+        resetDecoder(activeCodec)
+        requestKeyframe()
       }
     }
   }
 })
 
 onUnmounted(() => {
+  unmounted = true
   window.removeEventListener('blur', onWindowBlur)
-  if (mouseRafId) {
-    cancelAnimationFrame(mouseRafId)
-    mouseRafId = 0
+  document.removeEventListener('fullscreenchange', onFullscreenChange)
+  if (moveTimer !== null) {
+    clearTimeout(moveTimer)
+    moveTimer = null
   }
   if (ws) {
     ws.close()
@@ -465,10 +650,8 @@ onUnmounted(() => {
 }
 
 .stream-canvas {
-  max-width: 100vw;
-  max-height: 100vh;
-  aspect-ratio: 16 / 9;
-  object-fit: contain;
+  width: min(100vw, calc(100vh * var(--video-ar, 1.7777778)));
+  height: min(100vh, calc(100vw / var(--video-ar, 1.7777778)));
   cursor: default;
   display: block;
 }

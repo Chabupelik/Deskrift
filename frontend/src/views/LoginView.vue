@@ -145,8 +145,10 @@ async function startLogin() {
     // Replace polling with a single SSE connection — server pushes status every ~500 ms
     const src = new EventSource(`/api/v1/auth/login/${data.login_id}/events`)
     evtSource = src
+    let sseRetries = 0
 
     src.onmessage = (event) => {
+      sseRetries = 0
       try {
         const msg: { status: string; access_token?: string } = JSON.parse(event.data)
         if (msg.status === 'approved' && msg.access_token) {
@@ -168,6 +170,11 @@ async function startLogin() {
 
     src.onerror = () => {
       if (state.value !== 'waiting') return
+      sseRetries++
+      // Allow EventSource to auto-reconnect across transient proxy timeouts (e.g. Nginx 60s read timeout)
+      if (src.readyState === EventSource.CONNECTING && sseRetries < 5) {
+        return
+      }
       cleanupTimers()
       state.value = 'error'
       errorMessage.value = 'Ошибка соединения с сервером'

@@ -28,7 +28,8 @@ class AuthService:
         self.settings = settings or get_settings()
 
     async def request_login(self, client_ip: str) -> LoginInitResponse:
-        active_request = await self.redis.get("pending_login_request")
+        pending_key = f"pending_login_request:{client_ip}"
+        active_request = await self.redis.get(pending_key)
         if active_request:
             raise HTTPException(
                 status_code=status.HTTP_409_CONFLICT,
@@ -39,7 +40,7 @@ class AuthService:
         expires_in = 120
         await self.redis.set(f"login_request:{login_id}", "pending", ex=expires_in)
         await self.redis.set(f"login_ip:{login_id}", client_ip, ex=expires_in)
-        await self.redis.set("pending_login_request", login_id, ex=expires_in)
+        await self.redis.set(pending_key, login_id, ex=expires_in)
 
         await telegram_client.send_login_request(
             chat_id=self.settings.allowed_telegram_id,
@@ -49,6 +50,12 @@ class AuthService:
 
         return LoginInitResponse(login_id=login_id, expires_in=expires_in)
 
+    async def _clear_pending_for_login(self, login_id: str) -> str | None:
+        login_ip = await self.redis.get(f"login_ip:{login_id}")
+        if login_ip:
+            await self.redis.delete(f"pending_login_request:{login_ip}")
+        return login_ip
+
     async def check_login(
         self, login_id: str, client_ip: str | None = None
     ) -> LoginCheckResponse:
@@ -57,13 +64,16 @@ class AuthService:
             return LoginCheckResponse(status="expired")
 
         if status_val == "approved":
-            login_ip = await self.redis.get(f"login_ip:{login_id}")
+            # Consume atomically so concurrent check_login/SSE calls cannot mint two tokens
+            consumed = await self.redis.delete(f"login_request:{login_id}")
+            if consumed == 0:
+                return LoginCheckResponse(status="expired")
+
+            login_ip = await self._clear_pending_for_login(login_id)
             ips_to_clear = {ip for ip in (login_ip, client_ip) if ip}
             for ip in ips_to_clear:
                 await self.redis.delete(f"rate_limit:{ip}:/api/v1/auth/login")
             await self.redis.delete(f"login_ip:{login_id}")
-            await self.redis.delete(f"login_request:{login_id}")
-            await self.redis.delete("pending_login_request")
             token = create_jwt(self.settings.allowed_telegram_id)
             await self.redis.set(
                 f"active_session:{self.settings.allowed_telegram_id}",
@@ -77,9 +87,9 @@ class AuthService:
             )
 
         if status_val == "rejected":
+            await self._clear_pending_for_login(login_id)
             await self.redis.delete(f"login_ip:{login_id}")
             await self.redis.delete(f"login_request:{login_id}")
-            await self.redis.delete("pending_login_request")
             return LoginCheckResponse(status="rejected")
 
         return LoginCheckResponse(status="pending")
@@ -97,7 +107,10 @@ class AuthService:
             return
 
         cq = update.callback_query
-        if cq.from_user.id != self.settings.allowed_telegram_id:
+        if (
+            self.settings.allowed_telegram_id <= 0
+            or cq.from_user.id != self.settings.allowed_telegram_id
+        ):
             await telegram_client.answer_callback_query(
                 callback_query_id=cq.id,
                 text="Доступ запрещен",
@@ -117,7 +130,7 @@ class AuthService:
             current_status = await self.redis.get(f"login_request:{login_id}")
             if current_status == "pending":
                 await self.redis.set(f"login_request:{login_id}", "approved", ex=120)
-                await self.redis.delete("pending_login_request")
+                await self._clear_pending_for_login(login_id)
                 await telegram_client.answer_callback_query(
                     callback_query_id=cq.id,
                     text="Вход разрешен",
@@ -137,7 +150,7 @@ class AuthService:
         elif cq.data.startswith("reject:"):
             login_id = cq.data.split(":", 1)[1]
             await self.redis.set(f"login_request:{login_id}", "rejected", ex=60)
-            await self.redis.delete("pending_login_request")
+            await self._clear_pending_for_login(login_id)
             await telegram_client.answer_callback_query(
                 callback_query_id=cq.id,
                 text="Вход отклонен",
@@ -149,7 +162,10 @@ class AuthService:
                 )
 
         elif cq.data.startswith("revoke:"):
-            user_id = int(cq.data.split(":", 1)[1])
+            try:
+                user_id = int(cq.data.split(":", 1)[1])
+            except ValueError:
+                return
             token = await self.redis.get(f"active_session:{user_id}")
             if token:
                 await self.revoke_token(token, user_id)

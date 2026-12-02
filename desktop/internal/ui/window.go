@@ -171,14 +171,18 @@ func (s *SettingsWindow) save() {
 	_ = config.SetAutostart(autostart)
 	_ = s.cfg.Save()
 
-	s.client.UpdateConfig(s.cfg)
+	cfgCopy := *s.cfg
+	s.client.UpdateConfig(&cfgCopy)
 	wui.MessageBox("Deskrift", "Настройки сохранены")
 	s.Hide()
 }
 
 func (s *SettingsWindow) UpdateStatus(status string) {
-	if s.lblStatus != nil {
-		s.lblStatus.SetText("Статус: " + status)
+	s.mu.Lock()
+	lbl := s.lblStatus
+	s.mu.Unlock()
+	if lbl != nil {
+		lbl.SetText("Статус: " + status)
 	}
 }
 

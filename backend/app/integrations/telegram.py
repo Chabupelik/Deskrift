@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import html
 import logging
 from typing import Any
 
@@ -104,9 +105,10 @@ class TelegramClient:
         client_ip: str,
         login_id: str,
     ) -> int | None:
+        safe_ip = html.escape(client_ip)
         text = (
             "<b>🔔 Попытка входа в Deskrift</b>\n\n"
-            f"<b>IP адрес:</b> <code>{client_ip}</code>\n\n"
+            f"<b>IP адрес:</b> <code>{safe_ip}</code>\n\n"
             "Разрешить доступ к рабочему столу?"
         )
         reply_markup = {
