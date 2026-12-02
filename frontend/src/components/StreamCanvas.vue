@@ -1,19 +1,45 @@
 <template>
   <div class="stream-container" ref="containerRef" tabindex="0" @keydown="onKeyDown" @keyup="onKeyUp">
     <div class="canvas-wrapper">
-      <canvas
-        ref="canvasRef"
-        class="stream-canvas"
-        width="1920"
-        height="1080"
-        :style="{ '--video-ar': String(videoAspectRatio) }"
-        @pointerdown="onPointerDown"
-        @pointermove="onPointerMove"
-        @pointerup="onPointerUp"
-        @pointercancel="onPointerUp"
-        @wheel.prevent="onWheel"
-        @contextmenu.prevent
-      />
+      <div class="canvas-stage" :style="{ '--video-ar': String(videoAspectRatio) }">
+        <canvas
+          ref="canvasRef"
+          class="stream-canvas"
+          width="1920"
+          height="1080"
+          @pointerdown="onPointerDown"
+          @pointermove="onPointerMove"
+          @pointerup="onPointerUp"
+          @pointercancel="onPointerUp"
+          @wheel.prevent="onWheel"
+          @contextmenu.prevent
+        />
+        <div
+          v-if="showRemoteCursor && stream.pcOnline && remoteCursor.visible"
+          class="remote-cursor"
+          :class="{
+            'is-centered': remoteCursor.css === 'text' || remoteCursor.css === 'crosshair',
+            'is-hand': remoteCursor.css === 'pointer',
+          }"
+          :style="{ left: `${(remoteCursor.x * 100).toFixed(3)}%`, top: `${(remoteCursor.y * 100).toFixed(3)}%` }"
+          aria-hidden="true"
+        >
+          <svg v-if="remoteCursor.css === 'text'" width="14" height="20" viewBox="0 0 14 20" fill="none">
+            <path d="M4 2H10M4 18H10M7 2V18" stroke="#0f172a" stroke-width="3" stroke-linecap="round"/>
+            <path d="M4 2H10M4 18H10M7 2V18" stroke="#38bdf8" stroke-width="1.5" stroke-linecap="round"/>
+          </svg>
+          <svg v-else-if="remoteCursor.css === 'crosshair'" width="18" height="18" viewBox="0 0 18 18" fill="none">
+            <path d="M9 1V17M1 9H17" stroke="#0f172a" stroke-width="3" stroke-linecap="round"/>
+            <path d="M9 1V17M1 9H17" stroke="#38bdf8" stroke-width="1.5" stroke-linecap="round"/>
+          </svg>
+          <svg v-else-if="remoteCursor.css === 'pointer'" width="20" height="22" viewBox="0 0 20 22" fill="none">
+            <path d="M7.5 1.5C6.7 1.5 6 2.2 6 3V10.5L4.3 9.2C3.6 8.7 2.6 8.8 2.1 9.5C1.6 10.1 1.7 11.1 2.3 11.6L6.6 15.8C7.6 16.8 8.9 17.5 10.4 17.5H13.5C15.7 17.5 17.5 15.7 17.5 13.5V8.5C17.5 7.7 16.8 7 16 7C15.7 7 15.4 7.1 15.2 7.2C15 6.5 14.3 6 13.5 6C13.2 6 12.9 6.1 12.6 6.3C12.3 5.6 11.7 5.2 11 5.2C10.6 5.2 10.3 5.3 10 5.5V3C10 2.2 9.3 1.5 8.5 1.5H7.5Z" fill="#e0f2fe" stroke="#0284c7" stroke-width="1.5" stroke-linejoin="round"/>
+          </svg>
+          <svg v-else width="18" height="22" viewBox="0 0 18 22" fill="none">
+            <path d="M1.5 1.5L1.5 17.5L5.8 13.4L8.8 19.8L11.2 18.7L8.2 12.3L14.2 12.3L1.5 1.5Z" fill="#e0f2fe" stroke="#0284c7" stroke-width="1.6" stroke-linejoin="round"/>
+          </svg>
+        </div>
+      </div>
     </div>
 
     <div v-if="!isSupported" class="overlay">
@@ -100,6 +126,16 @@
           </svg>
           <span>Монитор {{ currentMonitorNumber }} / {{ monitorCount }}</span>
         </button>
+        <button
+          class="btn-monitor"
+          :class="{ 'is-active': showRemoteCursor }"
+          @click="showRemoteCursor = !showRemoteCursor"
+          :title="showRemoteCursor ? 'Скрыть удалённый курсор' : 'Показать удалённый курсор'"
+        >
+          <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round">
+            <path d="M4 4l7 17 2.5-7.5L21 11 4 4z"/>
+          </svg>
+        </button>
         <button class="btn-monitor" @click="toggleFullscreen" :title="isFullscreen ? 'Выйти из полноэкранного режима' : 'На весь экран'">
           <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round">
             <polyline v-if="!isFullscreen" points="15 3 21 3 21 9"/>
@@ -142,6 +178,8 @@ const monitorCount = ref(1)
 const isToolbarVisible = ref(false)
 const isFullscreen = ref(false)
 const videoAspectRatio = ref(16 / 9)
+const showRemoteCursor = ref(true)
+const remoteCursor = ref({ x: 0.5, y: 0.5, visible: false, css: 'default' })
 
 const MOVE_THROTTLE_MS = 8 // ~125 Hz coalescing, leading edge fires immediately
 
@@ -456,7 +494,7 @@ onMounted(async () => {
         console.error('WebCodecs VideoDecoder error:', e)
         if (unmounted || decoder !== d) return
         consecutiveDecodeErrors++
-        if (consecutiveDecodeErrors >= 3 && hwAccel === 'prefer-hardware') {
+        if (consecutiveDecodeErrors >= 1 && hwAccel === 'prefer-hardware') {
           hwAccel = 'no-preference'
         }
         hasKeyframe = false
@@ -558,8 +596,18 @@ onMounted(async () => {
               }
             }).catch(() => {})
           }
-        } else if (msg.type === 'cursor' && msg.css && canvas) {
-          canvas.style.cursor = msg.css
+        } else if (msg.type === 'cursor') {
+          if (msg.css && canvas) {
+            canvas.style.cursor = msg.css
+            remoteCursor.value.css = msg.css
+          }
+          if (typeof msg.x === 'number' && typeof msg.y === 'number') {
+            remoteCursor.value.x = Math.max(0, Math.min(1, msg.x))
+            remoteCursor.value.y = Math.max(0, Math.min(1, msg.y))
+          }
+          if (typeof msg.visible === 'boolean') {
+            remoteCursor.value.visible = msg.visible
+          }
         }
       } catch (err) {
         console.error('Failed to parse control message:', err)
@@ -658,11 +706,38 @@ onUnmounted(() => {
   height: 100vh;
 }
 
-.stream-canvas {
+.canvas-stage {
+  position: relative;
   width: min(100vw, calc(100vh * var(--video-ar, 1.7777778)));
   height: min(100vh, calc(100vw / var(--video-ar, 1.7777778)));
+}
+
+.stream-canvas {
+  width: 100%;
+  height: 100%;
   cursor: default;
   display: block;
+}
+
+.remote-cursor {
+  position: absolute;
+  pointer-events: none;
+  user-select: none;
+  z-index: 10;
+  margin-left: -1px;
+  margin-top: -1px;
+  filter: drop-shadow(0 1px 2px rgba(0, 0, 0, 0.55));
+}
+
+.remote-cursor.is-centered {
+  margin-left: 0;
+  margin-top: 0;
+  transform: translate(-50%, -50%);
+}
+
+.remote-cursor.is-hand {
+  margin-left: -7px;
+  margin-top: -2px;
 }
 
 .overlay {
@@ -827,6 +902,11 @@ onUnmounted(() => {
 .btn-monitor:hover {
   background: #3f3f46;
   color: #ffffff;
+}
+
+.btn-monitor.is-active {
+  border-color: #0284c7;
+  color: #e0f2fe;
 }
 
 .btn-exit {

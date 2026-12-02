@@ -38,6 +38,13 @@ type cursorInfo struct {
 	ptY     int32
 }
 
+type State struct {
+	CSS     string
+	X       int32
+	Y       int32
+	Visible bool
+}
+
 var stdCursors map[uintptr]string
 
 func init() {
@@ -69,19 +76,30 @@ func init() {
 	}
 }
 
-// GetCSS returns the CSS cursor name for the current system cursor.
-func GetCSS() string {
+// GetState returns the current system cursor CSS name, visibility, and physical coordinates.
+func GetState() State {
 	var info cursorInfo
 	info.cbSize = uint32(unsafe.Sizeof(info))
 	ret, _, _ := procGetCursorInfo.Call(uintptr(unsafe.Pointer(&info)))
 	if ret == 0 {
-		return "default"
+		return State{CSS: "default", Visible: true}
 	}
 	if info.flags&cursorShowing == 0 {
-		return "none"
+		return State{CSS: "none", X: info.ptX, Y: info.ptY, Visible: false}
 	}
-	if css, ok := stdCursors[info.hCursor]; ok {
-		return css
+	css := "default"
+	if found, ok := stdCursors[info.hCursor]; ok {
+		css = found
 	}
-	return "default"
+	return State{
+		CSS:     css,
+		X:       info.ptX,
+		Y:       info.ptY,
+		Visible: true,
+	}
+}
+
+// GetCSS returns the CSS cursor name for the current system cursor.
+func GetCSS() string {
+	return GetState().CSS
 }

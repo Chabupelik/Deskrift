@@ -2,7 +2,9 @@ package main
 
 import (
 	"flag"
+	"log"
 	"os"
+	"path/filepath"
 
 	"deskrift/internal/config"
 	"deskrift/internal/encoder"
@@ -12,8 +14,27 @@ import (
 	"deskrift/internal/ui"
 )
 
+func setupLogging() {
+	appData := os.Getenv("APPDATA")
+	if appData == "" {
+		return
+	}
+	dir := filepath.Join(appData, "Deskrift")
+	_ = os.MkdirAll(dir, 0755)
+	logPath := filepath.Join(dir, "deskrift.log")
+	if info, err := os.Stat(logPath); err == nil && info.Size() > 512*1024 {
+		_ = os.Remove(logPath)
+	}
+	f, err := os.OpenFile(logPath, os.O_CREATE|os.O_WRONLY|os.O_APPEND, 0644)
+	if err == nil {
+		log.SetOutput(f)
+		log.SetFlags(log.LstdFlags | log.Lmicroseconds)
+	}
+}
+
 func main() {
 	monitor.EnableDPIAwareness()
+	setupLogging()
 
 	trayFlag := flag.Bool("tray", false, "Start minimized to system tray")
 	flag.Parse()

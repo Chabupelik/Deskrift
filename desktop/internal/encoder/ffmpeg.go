@@ -8,6 +8,7 @@ import (
 	"io"
 	"log"
 	"os/exec"
+	"strings"
 	"sync"
 	"syscall"
 	"time"
@@ -76,19 +77,32 @@ func getProfile(quality string) ProfileParams {
 	return qualityProfiles["high"]
 }
 
+func effectiveFPS(codec string, p ProfileParams) int {
+	if codec == "libx264" && p.FPS > 30 {
+		// Software encoding at 60fps starves VM / Windows Sandbox vCPUs; cap at 30fps.
+		return 30
+	}
+	return p.FPS
+}
+
 func appendCodecArgs(args []string, codec string, p ProfileParams) []string {
 	// NOTE: Use "+low_delay" (additive) so we do NOT clear +global_header set by the FLV muxer!
 	if codec == "libx264" {
+		fps := effectiveFPS(codec, p)
+		gop := p.GOP
+		if fps < p.FPS && gop > fps*2 {
+			gop = fps * 2
+		}
 		return append(args,
 			"-c:v", "libx264",
 			"-preset", "ultrafast",
 			"-tune", "zerolatency",
 			"-profile:v", "baseline",
 			"-bf", "0",
-			"-crf", "24",
+			"-crf", "26",
 			"-maxrate", p.Maxrate,
 			"-bufsize", p.Bufsize,
-			"-g", fmt.Sprintf("%d", p.GOP),
+			"-g", fmt.Sprintf("%d", gop),
 			"-avioflags", "direct",
 			"-fflags", "nobuffer",
 			"-flags", "+low_delay",
@@ -126,7 +140,8 @@ func appendCodecArgs(args []string, codec string, p ProfileParams) []string {
 
 func buildDDAArgs(quality string, outputIdx, monitorWidth int, codec string) []string {
 	p := getProfile(quality)
-	filter := fmt.Sprintf("ddagrab=output_idx=%d:framerate=%d:draw_mouse=0:output_fmt=bgra:allow_fallback=1", outputIdx, p.FPS)
+	fps := effectiveFPS(codec, p)
+	filter := fmt.Sprintf("ddagrab=output_idx=%d:framerate=%d:draw_mouse=0:output_fmt=bgra:allow_fallback=1", outputIdx, fps)
 
 	needsScale := p.ScaleWidth > 0 && (monitorWidth <= 0 || monitorWidth > p.ScaleWidth)
 	if needsScale {
@@ -144,6 +159,7 @@ func buildDDAArgs(quality string, outputIdx, monitorWidth int, codec string) []s
 
 func buildGDIArgs(quality string, offsetX, offsetY, width, height int, codec string) []string {
 	p := getProfile(quality)
+	fps := effectiveFPS(codec, p)
 	if width <= 0 {
 		width = 1920
 	}
@@ -157,7 +173,7 @@ func buildGDIArgs(quality string, offsetX, offsetY, width, height int, codec str
 		"-hide_banner", "-loglevel", "error",
 		"-f", "gdigrab",
 		"-draw_mouse", "0",
-		"-framerate", fmt.Sprintf("%d", p.FPS),
+		"-framerate", fmt.Sprintf("%d", fps),
 		"-offset_x", fmt.Sprintf("%d", offsetX),
 		"-offset_y", fmt.Sprintf("%d", offsetY),
 		"-video_size", fmt.Sprintf("%dx%d", width, height),
@@ -174,22 +190,33 @@ func buildGDIArgs(quality string, offsetX, offsetY, width, height int, codec str
 }
 
 type Encoder struct {
-	mu         sync.Mutex
-	cmd        *exec.Cmd
-	Stdout     io.ReadCloser
-	reader     *FrameReader
-	firstFrame *Frame
-	running    bool
-	gen        uint64
+	mu            sync.Mutex
+	cmd           *exec.Cmd
+	Stdout        io.ReadCloser
+	reader        *FrameReader
+	firstFrame    *Frame
+	running       bool
+	gen           uint64
+	activeCapture string
+	nvencBroken   bool
+	ddaBroken     bool
 }
 
 func New() *Encoder {
 	return &Encoder{}
 }
 
-func (e *Encoder) spawnAndProbe(ctx context.Context, name string, args []string) (*exec.Cmd, io.ReadCloser, *FrameReader, *Frame, error) {
+func isNVENCUnsupported(stderr string) bool {
+	s := strings.ToLower(stderr)
+	return strings.Contains(s, "nvenc") ||
+		strings.Contains(s, "nvcuda") ||
+		strings.Contains(s, "no capable devices") ||
+		strings.Contains(s, "cannot load")
+}
+
+func (e *Encoder) spawnAndProbe(ctx context.Context, name string, args []string, probeTimeout time.Duration) (*exec.Cmd, io.ReadCloser, *FrameReader, *Frame, string, error) {
 	if ctx.Err() != nil {
-		return nil, nil, nil, nil, ctx.Err()
+		return nil, nil, nil, nil, "", ctx.Err()
 	}
 
 	cmd := exec.Command("ffmpeg", args...)
@@ -197,14 +224,14 @@ func (e *Encoder) spawnAndProbe(ctx context.Context, name string, args []string)
 
 	stdout, err := cmd.StdoutPipe()
 	if err != nil {
-		return nil, nil, nil, nil, err
+		return nil, nil, nil, nil, "", err
 	}
 	stderr := &tailBuffer{}
 	cmd.Stderr = stderr
 
 	if err := cmd.Start(); err != nil {
 		_ = stdout.Close()
-		return nil, nil, nil, nil, err
+		return nil, nil, nil, nil, "", err
 	}
 
 	reader := NewFrameReader(stdout)
@@ -226,46 +253,88 @@ func (e *Encoder) spawnAndProbe(ctx context.Context, name string, args []string)
 		_ = cmd.Wait()
 	}
 
-	timer := time.NewTimer(1500 * time.Millisecond)
+	timer := time.NewTimer(probeTimeout)
 	defer timer.Stop()
 
 	select {
 	case res := <-ch:
 		if res.err == nil && res.frame != nil {
-			return cmd, stdout, reader, res.frame, nil
+			return cmd, stdout, reader, res.frame, "", nil
 		}
 		cleanup()
-		log.Printf("[encoder] %s probe failed: %v (stderr: %s)", name, res.err, stderr.String())
-		return nil, nil, nil, nil, fmt.Errorf("%s failed: %w", name, res.err)
+		errText := stderr.String()
+		log.Printf("[encoder] %s probe failed: %v (stderr: %s)", name, res.err, errText)
+		return nil, nil, nil, nil, errText, fmt.Errorf("%s failed: %w", name, res.err)
 	case <-ctx.Done():
 		cleanup()
 		<-ch
-		return nil, nil, nil, nil, ctx.Err()
+		return nil, nil, nil, nil, "", ctx.Err()
 	case <-timer.C:
 		cleanup()
 		<-ch
-		log.Printf("[encoder] %s probe timeout (stderr: %s)", name, stderr.String())
-		return nil, nil, nil, nil, fmt.Errorf("%s probe timeout", name)
+		errText := stderr.String()
+		log.Printf("[encoder] %s probe timeout after %v (stderr: %s)", name, probeTimeout, errText)
+		return nil, nil, nil, nil, errText, fmt.Errorf("%s probe timeout", name)
 	}
 }
 
 func (e *Encoder) StartWithContext(ctx context.Context, quality string, outputIdx, offsetX, offsetY, width, height int) error {
-	candidates := []struct {
-		name string
-		args []string
-	}{
-		{"ddagrab+nvenc", buildDDAArgs(quality, outputIdx, width, "h264_nvenc")},
-		{"gdigrab+nvenc", buildGDIArgs(quality, offsetX, offsetY, width, height, "h264_nvenc")},
-		{"ddagrab+libx264", buildDDAArgs(quality, outputIdx, width, "libx264")},
-		{"gdigrab+libx264", buildGDIArgs(quality, offsetX, offsetY, width, height, "libx264")},
+	e.mu.Lock()
+	skipNVENC := e.nvencBroken
+	skipDDA := e.ddaBroken
+	e.mu.Unlock()
+
+	type candidate struct {
+		name    string
+		capture string
+		codec   string
+		timeout time.Duration
+		args    []string
 	}
+
+	var candidates []candidate
+	if !skipNVENC {
+		if !skipDDA {
+			candidates = append(candidates, candidate{
+				name: "ddagrab+nvenc", capture: "ddagrab", codec: "h264_nvenc",
+				timeout: 1800 * time.Millisecond,
+				args:    buildDDAArgs(quality, outputIdx, width, "h264_nvenc"),
+			})
+		}
+		candidates = append(candidates, candidate{
+			name: "gdigrab+nvenc", capture: "gdigrab", codec: "h264_nvenc",
+			timeout: 2200 * time.Millisecond,
+			args:    buildGDIArgs(quality, offsetX, offsetY, width, height, "h264_nvenc"),
+		})
+	}
+	if !skipDDA {
+		candidates = append(candidates, candidate{
+			name: "ddagrab+libx264", capture: "ddagrab", codec: "libx264",
+			timeout: 3500 * time.Millisecond,
+			args:    buildDDAArgs(quality, outputIdx, width, "libx264"),
+		})
+	}
+	candidates = append(candidates, candidate{
+		name: "gdigrab+libx264", capture: "gdigrab", codec: "libx264",
+		timeout: 4500 * time.Millisecond,
+		args:    buildGDIArgs(quality, offsetX, offsetY, width, height, "libx264"),
+	})
 
 	var lastErr error
 	for _, cand := range candidates {
 		if ctx.Err() != nil {
 			return ctx.Err()
 		}
-		cmd, stdout, reader, firstFrame, err := e.spawnAndProbe(ctx, cand.name, cand.args)
+		if cand.codec == "h264_nvenc" {
+			e.mu.Lock()
+			alreadyBroken := e.nvencBroken
+			e.mu.Unlock()
+			if alreadyBroken {
+				continue
+			}
+		}
+
+		cmd, stdout, reader, firstFrame, errText, err := e.spawnAndProbe(ctx, cand.name, cand.args, cand.timeout)
 		if err == nil {
 			e.mu.Lock()
 			if ctx.Err() != nil {
@@ -286,9 +355,16 @@ func (e *Encoder) StartWithContext(ctx context.Context, quality string, outputId
 			e.reader = reader
 			e.firstFrame = firstFrame
 			e.running = true
+			e.activeCapture = cand.capture
 			e.gen++
 			e.mu.Unlock()
 			return nil
+		}
+
+		if cand.codec == "h264_nvenc" && isNVENCUnsupported(errText) {
+			e.mu.Lock()
+			e.nvencBroken = true
+			e.mu.Unlock()
 		}
 		lastErr = err
 	}
@@ -311,6 +387,17 @@ func (e *Encoder) CurrentGen() uint64 {
 	e.mu.Lock()
 	defer e.mu.Unlock()
 	return e.gen
+}
+
+// MarkActiveCaptureStalled disables ddagrab for future starts if the stalled
+// pipeline was using ddagrab (common in Windows Sandbox / virtual indirect displays).
+func (e *Encoder) MarkActiveCaptureStalled(gen uint64) {
+	e.mu.Lock()
+	if e.gen == gen && e.activeCapture == "ddagrab" {
+		log.Printf("[encoder] ddagrab stalled after startup; switching future captures to gdigrab")
+		e.ddaBroken = true
+	}
+	e.mu.Unlock()
 }
 
 func (e *Encoder) NextFrame() (*Frame, error) {
@@ -366,6 +453,7 @@ func (e *Encoder) stopLocked() {
 	e.Stdout = nil
 	e.reader = nil
 	e.firstFrame = nil
+	e.activeCapture = ""
 }
 
 func (e *Encoder) IsRunning() bool {

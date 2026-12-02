@@ -4,9 +4,11 @@ import (
 	"context"
 	"encoding/json"
 	"log"
+	"math"
 	"net/url"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	"github.com/gorilla/websocket"
@@ -19,13 +21,14 @@ import (
 )
 
 const (
-	reconnectDelay       = 3 * time.Second
-	pingInterval         = 10 * time.Second
-	pongTimeout          = 30 * time.Second
-	writeTimeout         = 10 * time.Second
-	videoQueueCapacity   = 6
-	keyframeCooldown     = 500 * time.Millisecond
-	cursorPollInterval   = 16 * time.Millisecond
+	reconnectDelay     = 3 * time.Second
+	pingInterval       = 10 * time.Second
+	pongTimeout        = 30 * time.Second
+	writeTimeout       = 10 * time.Second
+	videoQueueCapacity = 6
+	keyframeCooldown   = 500 * time.Millisecond
+	cursorPollInterval = 16 * time.Millisecond
+	frameReadTimeout   = 2500 * time.Millisecond
 )
 
 const (
@@ -471,13 +474,28 @@ drained:
 			encGen := c.enc.CurrentGen()
 			sentConfig := false
 			droppingUntilKey := false
+			frameCount := 0
 
 			for streamCtx.Err() == nil {
+				var stalled atomic.Bool
+				watchdog := time.AfterFunc(frameReadTimeout, func() {
+					stalled.Store(true)
+					log.Printf("[relay] frame read timeout (%v) after %d frames; restarting pipeline", frameReadTimeout, frameCount)
+					c.enc.MarkActiveCaptureStalled(encGen)
+					c.enc.StopIfGen(encGen)
+				})
 				frame, err := c.enc.NextFrame()
+				watchdog.Stop()
 				if err != nil {
-					log.Printf("[relay] encoder stream ended: %v", err)
+					if !stalled.Load() && frameCount <= 2 && streamCtx.Err() == nil {
+						log.Printf("[relay] encoder exited early after %d frames: %v", frameCount, err)
+						c.enc.MarkActiveCaptureStalled(encGen)
+					} else {
+						log.Printf("[relay] encoder stream ended after %d frames: %v", frameCount, err)
+					}
 					break
 				}
+				frameCount++
 
 				if !sentConfig && frame.Codec != "" {
 					c.sendVideoConfig(sess, frame.Codec, mon.Width, mon.Height)
@@ -540,22 +558,55 @@ drained:
 		}
 	}()
 
-	// Cursor shape polling goroutine (~60 Hz, sends over priority ctrlCh)
+	// Cursor state & position polling goroutine (~60 Hz, sends over priority ctrlCh)
 	go func() {
 		ticker := time.NewTicker(cursorPollInterval)
 		defer ticker.Stop()
 		lastCSS := ""
+		var lastX int32 = -999999
+		var lastY int32 = -999999
+		lastVisible := false
+		initialized := false
+
 		for {
 			select {
 			case <-streamCtx.Done():
 				return
 			case <-ticker.C:
-				css := cursor.GetCSS()
-				if css == lastCSS {
+				c.mu.Lock()
+				var mon monitor.Monitor
+				if c.currentMonitorIdx < len(c.monitors) {
+					mon = c.monitors[c.currentMonitorIdx]
+				}
+				c.mu.Unlock()
+
+				st := cursor.GetState()
+				inMon := st.Visible && mon.Width > 0 && mon.Height > 0 &&
+					int(st.X) >= mon.Left && int(st.X) < mon.Left+mon.Width &&
+					int(st.Y) >= mon.Top && int(st.Y) < mon.Top+mon.Height
+
+				if initialized && st.CSS == lastCSS && st.X == lastX && st.Y == lastY && inMon == lastVisible {
 					continue
 				}
-				lastCSS = css
-				msg, _ := json.Marshal(map[string]string{"type": "cursor", "css": css})
+				initialized = true
+				lastCSS = st.CSS
+				lastX = st.X
+				lastY = st.Y
+				lastVisible = inMon
+
+				var normX, normY float64
+				if inMon {
+					normX = math.Round(float64(int(st.X)-mon.Left)/float64(mon.Width)*10000) / 10000
+					normY = math.Round(float64(int(st.Y)-mon.Top)/float64(mon.Height)*10000) / 10000
+				}
+
+				msg, _ := json.Marshal(map[string]any{
+					"type":    "cursor",
+					"css":     st.CSS,
+					"x":       normX,
+					"y":       normY,
+					"visible": inMon,
+				})
 				sess.sendCtrl(websocket.TextMessage, msg)
 			}
 		}
