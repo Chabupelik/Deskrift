@@ -26,9 +26,9 @@ const (
 	pongTimeout        = 30 * time.Second
 	writeTimeout       = 10 * time.Second
 	videoQueueCapacity = 6
-	keyframeCooldown   = 500 * time.Millisecond
+	keyframeCooldown   = 250 * time.Millisecond
 	cursorPollInterval = 16 * time.Millisecond
-	frameReadTimeout   = 2500 * time.Millisecond
+	frameReadTimeout   = 4000 * time.Millisecond
 )
 
 const (
@@ -389,18 +389,16 @@ func (c *Client) switchMonitor(targetIdx int) {
 
 func (c *Client) handleKeyframeRequest() {
 	c.mu.Lock()
-	sess := c.session
 	isStreaming := c.streamCancel != nil
 	now := time.Now()
-	if !isStreaming || sess == nil || now.Sub(c.lastKeyframeReq) < keyframeCooldown {
+	if !isStreaming || now.Sub(c.lastKeyframeReq) < keyframeCooldown {
 		c.mu.Unlock()
 		return
 	}
 	c.lastKeyframeReq = now
 	c.mu.Unlock()
 
-	c.stopStreaming()
-	c.startStreaming(sess)
+	c.enc.RequestIDR()
 }
 
 func (c *Client) startStreaming(sess *connSession) {
@@ -483,14 +481,19 @@ drained:
 
 			for streamCtx.Err() == nil {
 				var stalled atomic.Bool
-				watchdog := time.AfterFunc(frameReadTimeout, func() {
-					stalled.Store(true)
-					log.Printf("[relay] frame read timeout (%v) after %d frames; restarting pipeline", frameReadTimeout, frameCount)
-					c.enc.MarkActiveCaptureStalled(encGen)
-					c.enc.StopIfGen(encGen)
-				})
+				var watchdog *time.Timer
+				if frameCount == 0 {
+					watchdog = time.AfterFunc(frameReadTimeout, func() {
+						stalled.Store(true)
+						log.Printf("[relay] initial frame timeout (%v); restarting pipeline", frameReadTimeout)
+						c.enc.MarkActiveCaptureStalled(encGen)
+						c.enc.StopIfGen(encGen)
+					})
+				}
 				frame, err := c.enc.NextFrame()
-				watchdog.Stop()
+				if watchdog != nil {
+					watchdog.Stop()
+				}
 				if err != nil {
 					if !stalled.Load() && frameCount <= 2 && streamCtx.Err() == nil {
 						log.Printf("[relay] encoder exited early after %d frames: %v", frameCount, err)
@@ -503,8 +506,12 @@ drained:
 				frameCount++
 
 				if !sentConfig && frame.Codec != "" {
-					log.Printf("[relay] sending video_config codec=%s (%dx%d), firstFrame isKey=%v bytes=%d", frame.Codec, mon.Width, mon.Height, frame.IsKey, len(frame.Data))
-					c.sendVideoConfig(sess, frame.Codec, mon.Width, mon.Height)
+					streamW, streamH := mon.Width, mon.Height
+					if frame.Width > 0 && frame.Height > 0 {
+						streamW, streamH = frame.Width, frame.Height
+					}
+					log.Printf("[relay] sending video_config codec=%s (%dx%d), firstFrame isKey=%v bytes=%d", frame.Codec, streamW, streamH, frame.IsKey, len(frame.Data))
+					c.sendVideoConfig(sess, frame.Codec, streamW, streamH)
 					sentConfig = true
 				}
 

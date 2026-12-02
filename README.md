@@ -55,11 +55,11 @@
 │  ├──────────────────────────────────────────────────────────────────┤  │
 │  │ Standby Controller: 0% GPU/CPU в ожидании, запуск по требованию  │  │
 │  ├──────────────────────────────────────────────────────────────────┤  │
-│  │ Capture: DXGI Desktop Duplication (ddagrab) + GDI Fallback       │  │
+│  │ Capture: DXGI Desktop Duplication (D3D11) + GDI BitBlt Fallback    │  │
 │  ├──────────────────────────────────────────────────────────────────┤  │
-│  │ Hardware Encoder: FFmpeg + h264_nvenc (Baseline, Tune ULL, 60FPS)│  │
+│  │ Encoder: Native NVENC (zero-copy VRAM) + OpenH264 (CPU Fallback) │  │
 │  ├──────────────────────────────────────────────────────────────────┤  │
-│  │ Bitstream Parser: нарезка NAL/AUD (0x0000000109), флаги кадров   │  │
+│  │ Bitstream Framing: H.264 Annex B SPS/PPS + 0x01/0x00 Frame Tags  │  │
 │  ├──────────────────────────────────────────────────────────────────┤  │
 │  │ Win32 Input: SetCursorPos, mouse_event, keybd_event + Scan Codes │  │
 │  └──────────────────────────────────────────────────────────────────┘  │
@@ -79,14 +79,13 @@
    * **Основной метод:** Desktop Duplication API (DXGI / D3D11) — захват кадра напрямую из видеопамяти GPU.
    * **Резервный метод (Fallback):** GDI BitBlt — автоматическое переключение, если интерфейс дупликации экрана занят другой программой или недоступен.
 
-3. **Кодирование (NVIDIA NVENC):**
-   * Параметры энкодера: `-preset p1 -tune ull -zerolatency 1 -delay 0 -profile:v baseline -bf 0 -b_ref_mode 0`.
-   * Полное отключение B-кадров и буфера переупорядочивания (DPB = 0) гарантирует отправку каждого кадра без задержки на накопление пакетов.
-   * Аппаратный алгоритм **Spatial Adaptive Quantization** (`-spatial-aq 1 -aq-strength 8`) сохраняет резкость шрифтов, линий редакторов кода и мелких деталей интерфейса.
+3. **Нативное кодирование (NVENC / OpenH264) без внешних зависимостей:**
+   * При наличии GPU NVIDIA кадр кодируется прямо из VRAM (`NV_ENC_DEVICE_TYPE_DIRECTX`, Preset P1, Ultra-Low Latency, Baseline, 0 B-кадров, мгновенный `FORCEIDR`).
+   * В системах без NVIDIA (включая VM / Windows Sandbox / встроенную графику) автоматически используется встроенный в бинарник статический программный кодек **OpenH264** (`CAMERA_VIDEO_REAL_TIME`).
+   * Неизменные статические кадры пропускаются на уровне захвата — 0% лишнего трафика и нагрузки на простое.
 
-4. **Парсинг битового потока (Bitstream Slicing):**
-   * Внутренний парсер агента читает байтовый поток из FFmpeg и разделяет его по маркерам Access Unit Delimiter (`0x0000000109`).
-   * Каждый кадр помечается 1-байтовым префиксом (`0x01` — ключевой IDR кадр, `0x00` — дельта-кадр) и отправляется в WebSocket как законченный фрейм.
+4. **Упаковка битового потока:**
+   * Нативный медиамодуль (`deskrift_media.dll`, встроен в `deskrift.exe` через `go:embed`) напрямую отдает готовый H.264 Annex B access unit с актуальным `avc1.PPCCLL` и флагом ключевого кадра (`0x01` IDR / `0x00` delta).
 
 5. **Воспроизведение в браузере (WebCodecs):**
    * Браузер принимает кадр, передает его аппаратному декодеру `VideoDecoder` и моментально отрисовывает на `<canvas>` через `ctx.drawImage`.
@@ -120,7 +119,7 @@
 | Компонент | Технологии |
 |---|---|
 | **Desktop Agent** | Go 1.22+, Win32 API (`user32.dll`, `kernel32.dll`), `gonutz/wui/v2` (нативный GUI настроек), `energye/systray` (системный трей), gorilla/websocket |
-| **Медиа-движок** | FFmpeg 6+, NVIDIA NVENC (аппаратное H.264 кодирование), DXGI Desktop Duplication API (`ddagrab`), GDI Grab |
+| **Медиа-движок** | Встроенный `deskrift_media.dll` (DXGI Desktop Duplication + GDI BitBlt fallback, NVIDIA NVENC zero-copy VRAM + статический OpenH264) |
 | **Web Frontend** | Vue 3, TypeScript, Vite, Pinia, WebCodecs API (`VideoDecoder`), HTML5 Canvas |
 | **Relay Backend** | Python 3.12, FastAPI, Uvicorn, Asyncio WebSockets, Pydantic v2 |
 | **Хранилище / Кэш** | Redis 7 (состояние сессий, лимиты, pub/sub) |
@@ -175,8 +174,7 @@
 
 #### Требования:
 * Windows 10 или 11 (x64)
-* Видеокарта NVIDIA (GeForce GTX 10xx / RTX 20xx / 30xx / 40xx или новее)
-* Установленный и доступный в `PATH` бинарник **`ffmpeg.exe`** с поддержкой `h264_nvenc`
+* Никаких внешних зависимостей (FFmpeg не требуется): при наличии видеокарты NVIDIA используется аппаратный NVENC, в остальных случаях (VM, Windows Sandbox, iGPU) автоматически работает встроенный OpenH264.
 
 #### Сборка бинарника:
 ```bash
