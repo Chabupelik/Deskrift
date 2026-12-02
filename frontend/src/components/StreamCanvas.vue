@@ -148,6 +148,8 @@ const MOVE_THROTTLE_MS = 8 // ~125 Hz coalescing, leading edge fires immediately
 let ws: WebSocket | null = null
 let decoder: any = null
 let activeCodec = 'avc1.42c02a'
+let hwAccel: 'prefer-hardware' | 'no-preference' = 'prefer-hardware'
+let consecutiveDecodeErrors = 0
 let unmounted = false
 let lastSentX = -1
 let lastSentY = -1
@@ -160,12 +162,12 @@ let lastKeyframeReqAt = 0
 
 async function getSupportedH264Codec(): Promise<string> {
   const candidates = [
-    'avc1.42c033', // Constrained Baseline 5.1 (up to 4K)
-    'avc1.42e033',
-    'avc1.420033',
     'avc1.42c02a', // Constrained Baseline 4.2 (1080p60)
+    'avc1.42c028', // Constrained Baseline 4.0
     'avc1.42e02a',
     'avc1.42002a',
+    'avc1.42c033', // Constrained Baseline 5.1 (up to 4K)
+    'avc1.42e033',
     'avc1.42001f', // Baseline 3.1
     'avc1.42e01f',
   ]
@@ -188,7 +190,7 @@ async function getSupportedH264Codec(): Promise<string> {
 
 function requestKeyframe() {
   const now = performance.now()
-  if (now - lastKeyframeReqAt < 500) return
+  if (now - lastKeyframeReqAt < 2000) return
   if (ws && ws.readyState === WebSocket.OPEN && stream.pcOnline) {
     lastKeyframeReqAt = now
     ws.send(JSON.stringify({ type: 'request_keyframe' }))
@@ -435,6 +437,7 @@ onMounted(async () => {
   function makeDecoder(codecStr: string) {
     const d: any = new VideoDecoder({
       output(frame: VideoFrame) {
+        consecutiveDecodeErrors = 0
         const w = frame.displayWidth || frame.codedWidth
         const h = frame.displayHeight || frame.codedHeight
         if (w > 0 && h > 0) {
@@ -452,6 +455,10 @@ onMounted(async () => {
       error(e: DOMException) {
         console.error('WebCodecs VideoDecoder error:', e)
         if (unmounted || decoder !== d) return
+        consecutiveDecodeErrors++
+        if (consecutiveDecodeErrors >= 3 && hwAccel === 'prefer-hardware') {
+          hwAccel = 'no-preference'
+        }
         hasKeyframe = false
         awaitingKeyframe = true
         try { d.close() } catch {}
@@ -461,7 +468,7 @@ onMounted(async () => {
     })
     d.configure({
       codec: codecStr,
-      hardwareAcceleration: 'prefer-hardware',
+      hardwareAcceleration: hwAccel,
       optimizeForLatency: true,
     })
     return d
@@ -539,13 +546,15 @@ onMounted(async () => {
           if (targetCodec !== activeCodec && typeof VideoDecoder !== 'undefined' && 'isConfigSupported' in VideoDecoder) {
             ;(VideoDecoder as any).isConfigSupported({
               codec: targetCodec,
-              hardwareAcceleration: 'prefer-hardware',
+              hardwareAcceleration: hwAccel,
               optimizeForLatency: true,
             }).then((sup: any) => {
               if (!unmounted && sup && sup.supported && targetCodec !== activeCodec) {
                 activeCodec = targetCodec
-                resetDecoder(activeCodec)
-                requestKeyframe()
+                if (!hasKeyframe) {
+                  // No decoded keyframe yet — reconfigure right before the first IDR arrives
+                  resetDecoder(activeCodec)
+                }
               }
             }).catch(() => {})
           }

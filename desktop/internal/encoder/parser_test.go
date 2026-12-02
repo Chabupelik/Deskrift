@@ -124,3 +124,46 @@ func TestFLVFrameReaderWithFFmpeg(t *testing.T) {
 		t.Fatalf("expected >=2 frames and >=1 keyframe, got frames=%d keys=%d", frames, keys)
 	}
 }
+
+func TestFLVFrameReaderNVENCAndAnnexBFallback(t *testing.T) {
+	if _, err := exec.LookPath("ffmpeg"); err != nil {
+		t.Skip("ffmpeg not found in PATH")
+	}
+	args := []string{
+		"-hide_banner", "-loglevel", "error",
+		"-f", "lavfi", "-i", "testsrc2=s=1280x720:r=30:d=0.1",
+		"-vf", "format=yuv420p",
+	}
+	args = appendCodecArgs(args, "h264_nvenc", getProfile("medium"))
+	// Replace pipe:1 target already appended by appendCodecArgs if needed:
+	cmd := exec.Command("ffmpeg", args...)
+	out, err := cmd.Output()
+	if err == nil {
+		r := NewFrameReader(bytes.NewReader(out))
+		f, fErr := r.NextFrame()
+		if fErr != nil {
+			t.Fatalf("NVENC FLVFrameReader failed: %v", fErr)
+		}
+		if !f.IsKey || f.Codec == "" || !bytes.HasPrefix(f.Data, []byte{0, 0, 0, 1}) {
+			t.Fatalf("unexpected NVENC frame: isKey=%v codec=%q prefix=%x", f.IsKey, f.Codec, f.Data[:min(8, len(f.Data))])
+		}
+	}
+
+	// Verify Annex B inside FLV tag fallback (when avcC is empty)
+	var stream bytes.Buffer
+	stream.Write([]byte{'F', 'L', 'V', 0x01, 0x01, 0x00, 0x00, 0x00, 0x09, 0, 0, 0, 0})
+	annexB := []byte{
+		0x17, 0x01, 0x00, 0x00, 0x00,
+		0x00, 0x00, 0x00, 0x01, 0x67, 0x42, 0xc0, 0x28, 0x95,
+		0x00, 0x00, 0x00, 0x01, 0x65, 0x88, 0x84, 0x21,
+	}
+	stream.Write(buildTestFLVTag(9, annexB))
+	r := NewFrameReader(&stream)
+	f, err := r.NextFrame()
+	if err != nil {
+		t.Fatalf("Annex B fallback failed: %v", err)
+	}
+	if !f.IsKey || f.Codec != "avc1.42c028" || !bytes.Equal(f.Data, annexB[5:]) {
+		t.Fatalf("unexpected fallback frame: %+v", f)
+	}
+}

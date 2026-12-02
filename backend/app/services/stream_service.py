@@ -2,7 +2,6 @@ from __future__ import annotations
 
 import json
 import logging
-import time
 from typing import Annotated
 
 from fastapi import Depends, WebSocket, WebSocketDisconnect
@@ -22,7 +21,6 @@ class StreamService:
     ) -> None:
         self.manager = conn_manager
         self.auth_service = auth_service
-        self._last_keyframe_req = 0.0
 
     async def handle_pc_stream(self, websocket: WebSocket) -> None:
         await self.manager.connect_pc(websocket)
@@ -41,14 +39,7 @@ class StreamService:
                     logger.info("PC websocket disconnected: code=%s", msg.get("code"))
                     break
                 if msg.get("bytes"):
-                    accepted = await self.manager.send_to_browser(msg["bytes"])
-                    if not accepted:
-                        now = time.monotonic()
-                        if now - self._last_keyframe_req >= 1.0:
-                            self._last_keyframe_req = now
-                            await self.manager.send_text_to_pc(
-                                json.dumps({"type": "request_keyframe"})
-                            )
+                    await self.manager.send_to_browser(msg["bytes"])
                 elif msg.get("text"):
                     await self.manager.send_text_to_browser(msg["text"])
         except WebSocketDisconnect as exc:

@@ -459,7 +459,7 @@ drained:
 			c.input.SetMonitor(mon)
 			c.sendMonitorInfo(sess, mon, cnt, cur)
 
-			if err := c.enc.StartWithMonitor(q, mon.Index, mon.Left, mon.Top, mon.Width, mon.Height); err != nil {
+			if err := c.enc.StartWithContext(streamCtx, q, mon.Index, mon.Left, mon.Top, mon.Width, mon.Height); err != nil {
 				log.Printf("[relay] encoder start error: %v", err)
 				select {
 				case <-streamCtx.Done():

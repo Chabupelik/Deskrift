@@ -2,6 +2,7 @@ package encoder
 
 import (
 	"bytes"
+	"context"
 	"errors"
 	"fmt"
 	"io"
@@ -76,6 +77,7 @@ func getProfile(quality string) ProfileParams {
 }
 
 func appendCodecArgs(args []string, codec string, p ProfileParams) []string {
+	// NOTE: Use "+low_delay" (additive) so we do NOT clear +global_header set by the FLV muxer!
 	if codec == "libx264" {
 		return append(args,
 			"-c:v", "libx264",
@@ -89,7 +91,7 @@ func appendCodecArgs(args []string, codec string, p ProfileParams) []string {
 			"-g", fmt.Sprintf("%d", p.GOP),
 			"-avioflags", "direct",
 			"-fflags", "nobuffer",
-			"-flags", "low_delay",
+			"-flags", "+low_delay",
 			"-flush_packets", "1",
 			"-f", "flv", "pipe:1",
 		)
@@ -116,7 +118,7 @@ func appendCodecArgs(args []string, codec string, p ProfileParams) []string {
 		"-g", fmt.Sprintf("%d", p.GOP),
 		"-avioflags", "direct",
 		"-fflags", "nobuffer",
-		"-flags", "low_delay",
+		"-flags", "+low_delay",
 		"-flush_packets", "1",
 		"-f", "flv", "pipe:1",
 	)
@@ -135,7 +137,6 @@ func buildDDAArgs(quality string, outputIdx, monitorWidth int, codec string) []s
 	} else if codec == "libx264" {
 		filter += ",hwdownload,format=bgra,format=yuv420p"
 	}
-	// When scaling is not needed and codec is h264_nvenc, keep frames strictly in D3D11 VRAM (zero hwdownload).
 
 	args := []string{"-hide_banner", "-loglevel", "error", "-filter_complex", filter}
 	return appendCodecArgs(args, codec, p)
@@ -186,7 +187,11 @@ func New() *Encoder {
 	return &Encoder{}
 }
 
-func (e *Encoder) spawnAndProbe(name string, args []string) (*exec.Cmd, io.ReadCloser, *FrameReader, *Frame, error) {
+func (e *Encoder) spawnAndProbe(ctx context.Context, name string, args []string) (*exec.Cmd, io.ReadCloser, *FrameReader, *Frame, error) {
+	if ctx.Err() != nil {
+		return nil, nil, nil, nil, ctx.Err()
+	}
+
 	cmd := exec.Command("ffmpeg", args...)
 	cmd.SysProcAttr = &syscall.SysProcAttr{HideWindow: true}
 
@@ -213,38 +218,38 @@ func (e *Encoder) spawnAndProbe(name string, args []string) (*exec.Cmd, io.ReadC
 		ch <- probeResult{frame: f, err: fErr}
 	}()
 
+	cleanup := func() {
+		_ = stdout.Close()
+		if cmd.Process != nil {
+			_ = cmd.Process.Kill()
+		}
+		_ = cmd.Wait()
+	}
+
+	timer := time.NewTimer(1500 * time.Millisecond)
+	defer timer.Stop()
+
 	select {
 	case res := <-ch:
 		if res.err == nil && res.frame != nil {
 			return cmd, stdout, reader, res.frame, nil
 		}
-		_ = stdout.Close()
-		if cmd.Process != nil {
-			_ = cmd.Process.Kill()
-		}
-		_ = cmd.Wait()
+		cleanup()
 		log.Printf("[encoder] %s probe failed: %v (stderr: %s)", name, res.err, stderr.String())
 		return nil, nil, nil, nil, fmt.Errorf("%s failed: %w", name, res.err)
-	case <-time.After(2500 * time.Millisecond):
-		_ = stdout.Close()
-		if cmd.Process != nil {
-			_ = cmd.Process.Kill()
-		}
-		_ = cmd.Wait()
+	case <-ctx.Done():
+		cleanup()
+		<-ch
+		return nil, nil, nil, nil, ctx.Err()
+	case <-timer.C:
+		cleanup()
 		<-ch
 		log.Printf("[encoder] %s probe timeout (stderr: %s)", name, stderr.String())
 		return nil, nil, nil, nil, fmt.Errorf("%s probe timeout", name)
 	}
 }
 
-func (e *Encoder) StartWithMonitor(quality string, outputIdx, offsetX, offsetY, width, height int) error {
-	e.mu.Lock()
-	defer e.mu.Unlock()
-
-	if e.running {
-		return nil
-	}
-
+func (e *Encoder) StartWithContext(ctx context.Context, quality string, outputIdx, offsetX, offsetY, width, height int) error {
 	candidates := []struct {
 		name string
 		args []string
@@ -257,8 +262,24 @@ func (e *Encoder) StartWithMonitor(quality string, outputIdx, offsetX, offsetY, 
 
 	var lastErr error
 	for _, cand := range candidates {
-		cmd, stdout, reader, firstFrame, err := e.spawnAndProbe(cand.name, cand.args)
+		if ctx.Err() != nil {
+			return ctx.Err()
+		}
+		cmd, stdout, reader, firstFrame, err := e.spawnAndProbe(ctx, cand.name, cand.args)
 		if err == nil {
+			e.mu.Lock()
+			if ctx.Err() != nil {
+				e.mu.Unlock()
+				_ = stdout.Close()
+				if cmd.Process != nil {
+					_ = cmd.Process.Kill()
+				}
+				_ = cmd.Wait()
+				return ctx.Err()
+			}
+			if e.running {
+				e.stopLocked()
+			}
 			log.Printf("[encoder] started pipeline: %s (%dx%d quality=%s)", cand.name, width, height, quality)
 			e.cmd = cmd
 			e.Stdout = stdout
@@ -266,6 +287,7 @@ func (e *Encoder) StartWithMonitor(quality string, outputIdx, offsetX, offsetY, 
 			e.firstFrame = firstFrame
 			e.running = true
 			e.gen++
+			e.mu.Unlock()
 			return nil
 		}
 		lastErr = err
@@ -275,6 +297,10 @@ func (e *Encoder) StartWithMonitor(quality string, outputIdx, offsetX, offsetY, 
 		lastErr = errors.New("no video encoder pipeline succeeded")
 	}
 	return lastErr
+}
+
+func (e *Encoder) StartWithMonitor(quality string, outputIdx, offsetX, offsetY, width, height int) error {
+	return e.StartWithContext(context.Background(), quality, outputIdx, offsetX, offsetY, width, height)
 }
 
 func (e *Encoder) Start(quality string) error {

@@ -2,6 +2,7 @@ package encoder
 
 import (
 	"bufio"
+	"bytes"
 	"encoding/binary"
 	"errors"
 	"fmt"
@@ -169,7 +170,40 @@ func (fr *FrameReader) parseAVCConfig(avcC []byte) {
 	fr.spsPps = out
 }
 
+func isAnnexBPayload(src []byte) bool {
+	return bytes.HasPrefix(src, []byte{0x00, 0x00, 0x00, 0x01}) ||
+		bytes.HasPrefix(src, []byte{0x00, 0x00, 0x01})
+}
+
+func (fr *FrameReader) extractCodecFromAnnexB(data []byte) {
+	if fr.codec != "" {
+		return
+	}
+	for i := 0; i+6 < len(data); i++ {
+		if data[i] == 0 && data[i+1] == 0 {
+			start := 0
+			if data[i+2] == 1 {
+				start = i + 3
+			} else if data[i+2] == 0 && data[i+3] == 1 {
+				start = i + 4
+			}
+			if start > 0 && start+3 < len(data) && (data[start]&0x1F) == 7 {
+				fr.codec = fmt.Sprintf("avc1.%02x%02x%02x", data[start+1], data[start+2], data[start+3])
+				return
+			}
+		}
+	}
+}
+
 func (fr *FrameReader) avccToAnnexB(src []byte, isKey bool) ([]byte, error) {
+	// If extradata/avcC was empty, FFmpeg FLV may emit raw Annex B directly inside video tags.
+	if len(fr.spsPps) == 0 && isAnnexBPayload(src) {
+		out := make([]byte, len(src))
+		copy(out, src)
+		fr.extractCodecFromAnnexB(out)
+		return out, nil
+	}
+
 	nLen := fr.nalLenSize
 	if nLen == 0 {
 		nLen = 4
@@ -182,6 +216,12 @@ func (fr *FrameReader) avccToAnnexB(src []byte, isKey bool) ([]byte, error) {
 		for off+4 <= len(src) {
 			nalSize := int(binary.BigEndian.Uint32(src[off : off+4]))
 			if nalSize <= 0 || off+4+nalSize > len(src) {
+				if isAnnexBPayload(src) {
+					out := make([]byte, len(src))
+					copy(out, src)
+					fr.extractCodecFromAnnexB(out)
+					return out, nil
+				}
 				return nil, errors.New("malformed AVCC NALU length")
 			}
 			nalType := src[off+4] & 0x1F
@@ -229,6 +269,9 @@ func (fr *FrameReader) avccToAnnexB(src []byte, isKey bool) ([]byte, error) {
 		}
 		nals = append(nals, nal)
 		off += nLen + nalSize
+	}
+	if off != len(src) {
+		return nil, errors.New("trailing bytes in AVCC payload")
 	}
 	if isKey && !hasSPS && len(fr.spsPps) > 0 {
 		out = append(out, fr.spsPps...)
