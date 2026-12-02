@@ -135,7 +135,7 @@
     >
       <div
         class="toolbar"
-        :class="{ visible: isToolbarVisible || isDraggingToolbar }"
+        :class="{ visible: isToolbarVisible || isDraggingToolbar || showStatsPopover }"
       >
         <button
           class="drag-handle"
@@ -154,13 +154,16 @@
         <template v-if="!isToolbarCollapsed">
           <span class="status-label">{{ stream.pcOnline ? 'В сети' : 'Ожидание' }}</span>
 
-          <span
+          <button
             v-if="stream.pcOnline && stream.connected"
-            class="hud-metrics"
-            :title="`Приём + отдача: ${liveMetrics.kbpsTotal} КБ/с (~${liveMetrics.mbPerMin} МБ/мин) | Приём: ${liveMetrics.kbpsRx} КБ/с | Отдача: ${liveMetrics.kbpsTx} КБ/с | Сессия: ${liveMetrics.sessionMB} МБ`"
+            type="button"
+            class="hud-metrics-btn"
+            :class="{ 'is-active': showStatsPopover }"
+            @click="toggleStatsPopover"
+            title="Нажмите для подробной статистики"
           >
             {{ liveMetrics.fps }} FPS · {{ formattedBandwidth }}
-          </span>
+          </button>
 
           <label class="hud-select-wrap" title="Качество видеопотока">
             <select
@@ -240,6 +243,31 @@
           </svg>
         </button>
       </div>
+
+      <div
+        v-if="showStatsPopover && !isToolbarCollapsed && stream.pcOnline && stream.connected"
+        class="stats-popover"
+        :class="{ 'open-up': isPopoverUpward }"
+      >
+        <div class="stats-popover-header">
+          <span>Статистика потока</span>
+          <button type="button" class="stats-close" @click="showStatsPopover = false" title="Закрыть">×</button>
+        </div>
+        <div class="stats-grid">
+          <span class="stats-k">FPS</span>
+          <span class="stats-v">{{ liveMetrics.fps }} / {{ stream.fps }}</span>
+          <span class="stats-k">Разрешение</span>
+          <span class="stats-v">{{ stream.remoteWidth }}×{{ stream.remoteHeight }}</span>
+          <span class="stats-k">Приём (видео)</span>
+          <span class="stats-v">{{ liveMetrics.kbpsRx }} КБ/с</span>
+          <span class="stats-k">Отдача (ввод)</span>
+          <span class="stats-v">{{ liveMetrics.kbpsTx }} КБ/с</span>
+          <span class="stats-k">Всего / сек</span>
+          <span class="stats-v">{{ formattedBandwidth }} (~{{ liveMetrics.mbPerMin }} МБ/мин)</span>
+          <span class="stats-k">За сессию</span>
+          <span class="stats-v">{{ liveMetrics.sessionMB }} МБ</span>
+        </div>
+      </div>
     </div>
   </div>
 </template>
@@ -272,6 +300,15 @@ const videoAspectRatio = ref(16 / 9)
 const showRemoteCursor = ref(true)
 const remoteCursor = ref({ x: 0.5, y: 0.5, visible: false, css: 'default' })
 const showStreamDiagnostic = ref(false)
+const showStatsPopover = ref(false)
+const isPopoverUpward = computed(() => {
+  if (!toolbarPos.value || typeof window === 'undefined') return false
+  return toolbarPos.value.y > window.innerHeight - 230
+})
+function toggleStatsPopover() {
+  showStatsPopover.value = !showStatsPopover.value
+  containerRef.value?.focus()
+}
 const stats = ref({ rxFrames: 0, rxKeys: 0, decodedFrames: 0, lastError: '' })
 const liveMetrics = ref({
   fps: 0,
@@ -1391,15 +1428,90 @@ onUnmounted(() => {
   font-weight: 500;
 }
 
-.hud-metrics {
+.hud-metrics-btn {
   font-size: 0.72rem;
   color: #e4e4e7;
   background: rgba(39, 39, 42, 0.55);
   border: 1px solid #3f3f46;
   border-radius: 6px;
-  padding: 0.2rem 0.45rem;
+  padding: 0.2rem 0.5rem;
   font-variant-numeric: tabular-nums;
   white-space: nowrap;
+  cursor: pointer;
+  transition: all 0.15s ease;
+}
+
+.hud-metrics-btn:hover {
+  background: #3f3f46;
+  color: #ffffff;
+}
+
+.hud-metrics-btn.is-active {
+  border-color: #0284c7;
+  background: rgba(2, 132, 199, 0.2);
+  color: #e0f2fe;
+}
+
+.stats-popover {
+  position: absolute;
+  top: calc(100% + 6px);
+  left: 0;
+  min-width: 245px;
+  background: rgba(18, 18, 21, 0.96);
+  backdrop-filter: blur(10px);
+  border: 1px solid #3f3f46;
+  border-radius: 8px;
+  padding: 0.55rem 0.7rem;
+  box-shadow: 0 12px 28px rgba(0, 0, 0, 0.55);
+  font-variant-numeric: tabular-nums;
+}
+
+.stats-popover.open-up {
+  top: auto;
+  bottom: calc(100% + 6px);
+}
+
+.stats-popover-header {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  font-size: 0.75rem;
+  font-weight: 600;
+  color: #fafafa;
+  margin-bottom: 0.45rem;
+  padding-bottom: 0.35rem;
+  border-bottom: 1px solid #27272a;
+}
+
+.stats-close {
+  background: transparent;
+  border: none;
+  color: #a1a1aa;
+  cursor: pointer;
+  font-size: 1rem;
+  line-height: 1;
+  padding: 0 0.2rem;
+}
+
+.stats-close:hover {
+  color: #ffffff;
+}
+
+.stats-grid {
+  display: grid;
+  grid-template-columns: auto 1fr;
+  gap: 0.25rem 0.85rem;
+  font-size: 0.72rem;
+}
+
+.stats-k {
+  color: #a1a1aa;
+}
+
+.stats-v {
+  color: #f4f4f5;
+  text-align: right;
+  font-weight: 500;
 }
 
 .btn-monitor {

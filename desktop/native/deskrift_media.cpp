@@ -60,6 +60,46 @@ uint64_t qpc_now_us() {
     return static_cast<uint64_t>((now.QuadPart * 1000000LL) / freq.QuadPart);
 }
 
+class HighResTimer {
+public:
+    HighResTimer() {
+        HMODULE k32 = GetModuleHandleW(L"kernel32.dll");
+        using FnCreateWaitableTimerExW = HANDLE(WINAPI*)(LPSECURITY_ATTRIBUTES, LPCWSTR, DWORD, DWORD);
+        if (k32) {
+            auto fn = reinterpret_cast<FnCreateWaitableTimerExW>(
+                reinterpret_cast<void*>(GetProcAddress(k32, "CreateWaitableTimerExW"))
+            );
+            if (fn) {
+                // CREATE_WAITABLE_TIMER_HIGH_RESOLUTION (Windows 10 1803+) gives ~0.5ms precision.
+                timer_ = fn(nullptr, nullptr, 0x00000002, TIMER_ALL_ACCESS);
+            }
+        }
+    }
+    ~HighResTimer() {
+        if (timer_) CloseHandle(timer_);
+    }
+    HighResTimer(const HighResTimer&) = delete;
+    HighResTimer& operator=(const HighResTimer&) = delete;
+
+    void sleep_us(uint64_t us) const {
+        if (us < 500) return;
+        if (timer_) {
+            LARGE_INTEGER due{};
+            uint64_t wait_us = (us > 350) ? (us - 350) : us;
+            due.QuadPart = -static_cast<LONGLONG>(wait_us * 10ULL);
+            if (SetWaitableTimer(timer_, &due, 0, nullptr, nullptr, FALSE)) {
+                WaitForSingleObject(timer_, INFINITE);
+                return;
+            }
+        }
+        DWORD ms = static_cast<DWORD>(us / 1000);
+        if (ms > 0) Sleep(ms);
+    }
+
+private:
+    HANDLE timer_ = nullptr;
+};
+
 // Extracts "avc1.PPCCLL" from the first SPS NAL (type 7) found in an Annex B buffer.
 bool extract_avc1_codec(const uint8_t* data, size_t size, char out_codec[16]) {
     size_t i = 0;
@@ -1191,7 +1231,7 @@ public:
     }
 
     // Captures screen into bits_. Returns 1 if changed (or frame 0), 0 if unchanged, -1 on error/resize.
-    int capture(int32_t timeout_ms, std::string& err) {
+    int capture(int32_t timeout_ms, const HighResTimer& timer, std::string& err) {
         // Detect single-monitor resize immediately (common when resizing Windows Sandbox window).
         if (left_ == 0 && top_ == 0) {
             int sw = GetSystemMetrics(SM_CXSCREEN);
@@ -1218,7 +1258,7 @@ public:
         }
 
         if (timeout_ms > 0) {
-            Sleep(static_cast<DWORD>(std::min<int32_t>(timeout_ms, 25)));
+            timer.sleep_us(static_cast<uint64_t>(std::min<int32_t>(timeout_ms, 12)) * 1000ULL);
         }
         return 0;
     }
@@ -1284,8 +1324,9 @@ struct DeskriftSession {
     int32_t enc_w = 0;
     int32_t enc_h = 0;
     int32_t min_interval_us = 16666;
-    uint64_t last_emit_us = 0;
+    uint64_t next_emit_us = 0;
     uint64_t start_us = 0;
+    HighResTimer wait_timer;
     char backend_name[32]{};
     char last_codec[16]{};
 
@@ -1372,11 +1413,10 @@ struct DeskriftSession {
             return flush_pending(out_buf, out_cap, info);
         }
 
-        if (!force_idr && last_emit_us > 0) {
-            uint64_t elapsed = qpc_now_us() - last_emit_us;
-            if (elapsed < static_cast<uint64_t>(min_interval_us)) {
-                DWORD wait_ms = static_cast<DWORD>((min_interval_us - elapsed) / 1000);
-                if (wait_ms > 0) Sleep(wait_ms);
+        if (!force_idr && next_emit_us > 0) {
+            uint64_t now = qpc_now_us();
+            if (now < next_emit_us) {
+                wait_timer.sleep_us(next_emit_us - now);
             }
         }
 
@@ -1421,7 +1461,7 @@ struct DeskriftSession {
             if (!ok) return -1;
         } else {
             int32_t wait_ms = (force_idr && gdi->has_frame()) ? 0 : timeout_ms;
-            int cap = gdi->capture(wait_ms, err);
+            int cap = gdi->capture(wait_ms, wait_timer, err);
             if (cap < 0) return -1;
             if (cap == 0 && !(force_idr && gdi->has_frame())) {
                 return 0;
@@ -1437,7 +1477,12 @@ struct DeskriftSession {
             return 0;
         }
 
-        last_emit_us = qpc_now_us();
+        uint64_t done_us = qpc_now_us();
+        if (next_emit_us == 0 || done_us > next_emit_us + static_cast<uint64_t>(min_interval_us)) {
+            next_emit_us = done_us + static_cast<uint64_t>(min_interval_us);
+        } else {
+            next_emit_us += static_cast<uint64_t>(min_interval_us);
+        }
         if (is_key) {
             extract_avc1_codec(packet_buf.data(), packet_buf.size(), last_codec);
         }
