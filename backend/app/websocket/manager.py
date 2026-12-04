@@ -10,7 +10,7 @@ from fastapi import WebSocket
 logger = logging.getLogger(__name__)
 
 MAX_CTRL_QUEUE = 128
-MAX_VIDEO_QUEUE = 16
+MAX_VIDEO_QUEUE = 8
 
 
 async def _close_ws_safely(ws: WebSocket, label: str) -> None:

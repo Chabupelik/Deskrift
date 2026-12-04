@@ -1065,6 +1065,12 @@ onMounted(async () => {
           } else if (dimChanged) {
             resetDecoder(activeCodec)
           }
+        } else if (msg.type === 'v_probe' && typeof msg.id === 'number') {
+          sendWsJson({
+            type: 'v_ack',
+            id: msg.id,
+            q: decoder ? decoder.decodeQueueSize : 0,
+          })
         } else if (msg.type === 'cursor') {
           if (msg.css && canvas) {
             canvas.style.cursor = msg.css
@@ -1098,8 +1104,8 @@ onMounted(async () => {
         stats.value.rxFrames++
         if (isKey) stats.value.rxKeys++
 
-        // Allow higher queue threshold before cold-start hardware decode produces its first frame.
-        const queueLimit = stats.value.decodedFrames > 0 ? 10 : 24
+        // Keep decoder queue ultra-tight once decoding has started so frames cannot lag behind.
+        const queueLimit = stats.value.decodedFrames > 0 ? 4 : 24
         if (decoder.decodeQueueSize > queueLimit) {
           if (isKey) {
             resetDecoder(activeCodec)

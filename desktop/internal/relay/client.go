@@ -21,14 +21,18 @@ import (
 )
 
 const (
-	reconnectDelay     = 3 * time.Second
-	pingInterval       = 10 * time.Second
-	pongTimeout        = 30 * time.Second
-	writeTimeout       = 10 * time.Second
-	videoQueueCapacity = 6
-	keyframeCooldown   = 250 * time.Millisecond
-	cursorPollInterval = 16 * time.Millisecond
-	frameReadTimeout   = 4000 * time.Millisecond
+	reconnectDelay       = 3 * time.Second
+	pingInterval         = 10 * time.Second
+	pongTimeout          = 30 * time.Second
+	writeTimeout         = 10 * time.Second
+	videoQueueCapacity   = 6
+	keyframeCooldown     = 250 * time.Millisecond
+	cursorPollInterval   = 16 * time.Millisecond
+	frameReadTimeout     = 4000 * time.Millisecond
+	probeInterval        = 200 * time.Millisecond
+	maxQueueDelay        = 320 * time.Millisecond
+	minCongestionTimeout = 420 * time.Millisecond
+	maxPauseDuration     = 1600 * time.Millisecond
 )
 
 const (
@@ -39,17 +43,200 @@ const (
 	StatusStreaming     = "Трансляция активна"
 )
 
+type probeEntry struct {
+	id     uint32
+	sentAt time.Time
+}
+
+// pipeMonitor tracks end-to-end WebSocket/tunnel delivery latency using periodic v_probe/v_ack pairs.
+// If downstream buffers (TCP/Nginx/tunnel/decoder) accumulate >~350ms of video frames, it pauses
+// frame pushes until the backlog drains and triggers a fresh IDR keyframe so latency snaps back to live.
+type pipeMonitor struct {
+	mu           sync.Mutex
+	onResume     func()
+	enabled      bool
+	paused       bool
+	pauseGen     uint64
+	pauseUntil   time.Time
+	hardDeadline time.Time
+	minRTT       time.Duration
+	minRTSSetAt  time.Time
+	decodeQ      int
+	probes       []probeEntry
+	lastProbeAt  time.Time
+}
+
+func newPipeMonitor(onResume func()) *pipeMonitor {
+	return &pipeMonitor{onResume: onResume}
+}
+
+func (pm *pipeMonitor) reset() {
+	pm.mu.Lock()
+	pm.paused = false
+	pm.pauseGen++
+	pm.probes = pm.probes[:0]
+	pm.decodeQ = 0
+	pm.mu.Unlock()
+}
+
+func (pm *pipeMonitor) onProbeSent(id uint32, now time.Time) {
+	pm.mu.Lock()
+	if len(pm.probes) >= 32 {
+		copy(pm.probes, pm.probes[1:])
+		pm.probes[len(pm.probes)-1] = probeEntry{id: id, sentAt: now}
+	} else {
+		pm.probes = append(pm.probes, probeEntry{id: id, sentAt: now})
+	}
+	pm.lastProbeAt = now
+	pm.mu.Unlock()
+}
+
+func (pm *pipeMonitor) enterPauseLocked(now time.Time, hold time.Duration) {
+	if pm.paused {
+		return
+	}
+	pm.paused = true
+	pm.pauseGen++
+	gen := pm.pauseGen
+	pm.pauseUntil = now.Add(hold)
+	pm.hardDeadline = now.Add(maxPauseDuration)
+	cb := pm.onResume
+	wait := maxPauseDuration
+	if len(pm.probes) == 0 && hold < wait {
+		wait = hold
+	}
+	time.AfterFunc(wait, func() {
+		if pm.finishPauseByGen(gen) && cb != nil {
+			cb()
+		}
+	})
+}
+
+func (pm *pipeMonitor) finishPauseByGen(gen uint64) bool {
+	pm.mu.Lock()
+	defer pm.mu.Unlock()
+	if !pm.paused || pm.pauseGen != gen {
+		return false
+	}
+	pm.paused = false
+	pm.probes = pm.probes[:0]
+	pm.decodeQ = 0
+	return true
+}
+
+func (pm *pipeMonitor) onAck(id uint32, decodeQ int, now time.Time) {
+	var resumeNow bool
+	var scheduleDelay time.Duration
+	var scheduleGen uint64
+
+	pm.mu.Lock()
+	pm.enabled = true
+	pm.decodeQ = decodeQ
+
+	var rtt time.Duration
+	found := false
+	cut := 0
+	for i, p := range pm.probes {
+		if p.id <= id {
+			cut = i + 1
+			if p.id == id {
+				rtt = now.Sub(p.sentAt)
+				found = true
+			}
+		} else {
+			break
+		}
+	}
+	if cut > 0 {
+		copy(pm.probes, pm.probes[cut:])
+		pm.probes = pm.probes[:len(pm.probes)-cut]
+	}
+
+	if found {
+		if rtt < 15*time.Millisecond {
+			rtt = 15 * time.Millisecond
+		}
+		if pm.minRTT == 0 || rtt < pm.minRTT || now.Sub(pm.minRTSSetAt) > 20*time.Second {
+			pm.minRTT = rtt
+			pm.minRTSSetAt = now
+		}
+	}
+
+	if !pm.paused {
+		congestedByRTT := found && pm.minRTT > 0 && (rtt-pm.minRTT) > maxQueueDelay
+		if congestedByRTT || decodeQ >= 5 {
+			pm.enterPauseLocked(now, 150*time.Millisecond)
+		}
+	} else if len(pm.probes) == 0 && decodeQ <= 2 {
+		if !now.Before(pm.pauseUntil) {
+			pm.paused = false
+			resumeNow = true
+		} else {
+			scheduleDelay = pm.pauseUntil.Sub(now)
+			scheduleGen = pm.pauseGen
+		}
+	}
+	cb := pm.onResume
+	pm.mu.Unlock()
+
+	if resumeNow && cb != nil {
+		cb()
+	} else if scheduleDelay > 0 && cb != nil {
+		time.AfterFunc(scheduleDelay, func() {
+			if pm.finishPauseByGen(scheduleGen) {
+				cb()
+			}
+		})
+	}
+}
+
+func (pm *pipeMonitor) shouldDropFrame(now time.Time) bool {
+	var resumeNow bool
+	pm.mu.Lock()
+	if !pm.enabled {
+		pm.mu.Unlock()
+		return false
+	}
+
+	if !pm.paused {
+		threshold := pm.minRTT + maxQueueDelay
+		if threshold < minCongestionTimeout {
+			threshold = minCongestionTimeout
+		}
+		if len(pm.probes) > 0 && now.Sub(pm.probes[0].sentAt) > threshold {
+			pm.enterPauseLocked(now, 150*time.Millisecond)
+		} else if pm.decodeQ >= 5 {
+			pm.enterPauseLocked(now, 150*time.Millisecond)
+		}
+	} else if (len(pm.probes) == 0 && pm.decodeQ <= 2 && !now.Before(pm.pauseUntil)) || !now.Before(pm.hardDeadline) {
+		pm.paused = false
+		pm.probes = pm.probes[:0]
+		pm.decodeQ = 0
+		resumeNow = true
+	}
+	paused := pm.paused
+	cb := pm.onResume
+	pm.mu.Unlock()
+
+	if resumeNow && cb != nil {
+		cb()
+	}
+	return paused
+}
+
 type writeMsg struct {
 	msgType int
 	data    []byte
 }
 
 type connSession struct {
-	conn   *websocket.Conn
-	ctx    context.Context
-	cancel context.CancelFunc
-	ctrlCh chan writeMsg
-	vidCh  chan []byte
+	conn        *websocket.Conn
+	ctx         context.Context
+	cancel      context.CancelFunc
+	ctrlCh      chan writeMsg
+	vidCh       chan []byte
+	pipe        *pipeMonitor
+	nextProbeID atomic.Uint32
 }
 
 func (s *connSession) sendCtrl(msgType int, data []byte) {
@@ -206,6 +393,7 @@ func (c *Client) connect(serverURL, pcSecret string) error {
 		cancel: cancel,
 		ctrlCh: make(chan writeMsg, 64),
 		vidCh:  make(chan []byte, videoQueueCapacity),
+		pipe:   newPipeMonitor(c.enc.RequestIDR),
 	}
 
 	_ = conn.SetReadDeadline(time.Now().Add(pongTimeout))
@@ -274,6 +462,8 @@ func (c *Client) connect(serverURL, pcSecret string) error {
 		case "request_keyframe":
 			log.Printf("[relay] cmd: request_keyframe")
 			c.handleKeyframeRequest()
+		case "v_ack":
+			sess.pipe.onAck(ev.ID, ev.Q, time.Now())
 		default:
 			c.input.HandleEvent(&ev)
 		}
@@ -313,6 +503,21 @@ func (c *Client) runWriter(sess *connSession) {
 				sess.cancel()
 				_ = sess.conn.Close()
 				return
+			}
+			now := time.Now()
+			sess.pipe.mu.Lock()
+			due := now.Sub(sess.pipe.lastProbeAt) >= probeInterval
+			sess.pipe.mu.Unlock()
+			if due {
+				pid := sess.nextProbeID.Add(1)
+				probeMsg, _ := json.Marshal(map[string]any{"type": "v_probe", "id": pid})
+				_ = sess.conn.SetWriteDeadline(time.Now().Add(writeTimeout))
+				if err := sess.conn.WriteMessage(websocket.TextMessage, probeMsg); err != nil {
+					sess.cancel()
+					_ = sess.conn.Close()
+					return
+				}
+				sess.pipe.onProbeSent(pid, time.Now())
 			}
 		}
 	}
@@ -474,6 +679,7 @@ func (c *Client) startStreaming(sess *connSession) {
 	c.setStatus(StatusStreaming)
 
 	// Drain any stale frames left in vidCh from a prior stream session
+	sess.pipe.reset()
 	for {
 		select {
 		case <-sess.vidCh:
@@ -560,6 +766,11 @@ drained:
 					log.Printf("[relay] sending video_config codec=%s (%dx%d), firstFrame isKey=%v bytes=%d", frame.Codec, streamW, streamH, frame.IsKey, len(frame.Data))
 					c.sendVideoConfig(sess, frame.Codec, streamW, streamH)
 					sentConfig = true
+				}
+
+				if sentConfig && sess.pipe.shouldDropFrame(time.Now()) {
+					droppingUntilKey = true
+					continue
 				}
 
 				if !frame.IsKey && droppingUntilKey {

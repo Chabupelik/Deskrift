@@ -205,6 +205,8 @@ var codeMap = map[string]keySpec{
 type InputEvent struct {
 	Type    string `json:"type"`
 	Index   int    `json:"index,omitempty"`
+	ID      uint32 `json:"id,omitempty"`
+	Q       int    `json:"q,omitempty"`
 	Quality string `json:"quality,omitempty"`
 	FPS     int    `json:"fps,omitempty"`
 	X       *int   `json:"x,omitempty"`
