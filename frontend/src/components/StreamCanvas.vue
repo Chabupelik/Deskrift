@@ -617,11 +617,9 @@ function pointerButtonName(e: PointerEvent): 'left' | 'right' | 'middle' {
 }
 
 function onPointerDown(e: PointerEvent) {
+  if (e.button < 0 || e.button > 2) return
   e.preventDefault()
   containerRef.value?.focus()
-  try {
-    ;(e.target as HTMLElement)?.setPointerCapture(e.pointerId)
-  } catch {}
   flushPendingMods()
   const button = pointerButtonName(e)
   pressedButtons.add(button)
@@ -634,23 +632,14 @@ function onPointerMove(e: PointerEvent) {
 }
 
 function onPointerUp(e: PointerEvent) {
+  if (e.button < 0 || e.button > 2) return
   e.preventDefault()
-  try {
-    if ((e.target as HTMLElement)?.hasPointerCapture(e.pointerId)) {
-      ;(e.target as HTMLElement)?.releasePointerCapture(e.pointerId)
-    }
-  } catch {}
   const button = pointerButtonName(e)
   pressedButtons.delete(button)
   sendMouseEvent('mouseup', e, button)
 }
 
-function onPointerCancel(e: PointerEvent) {
-  try {
-    if ((e.target as HTMLElement)?.hasPointerCapture(e.pointerId)) {
-      ;(e.target as HTMLElement)?.releasePointerCapture(e.pointerId)
-    }
-  } catch {}
+function onPointerCancel() {
   if (moveTimer !== null) {
     clearTimeout(moveTimer)
     moveTimer = null
@@ -662,6 +651,15 @@ function onPointerCancel(e: PointerEvent) {
     }
   }
   pressedButtons.clear()
+}
+
+function onGlobalPointerUp(e: PointerEvent) {
+  if (pressedButtons.size === 0 || e.target === canvasRef.value) return
+  if (e.button < 0 || e.button > 2) return
+  const button = pointerButtonName(e)
+  if (pressedButtons.delete(button) && ws && ws.readyState === WebSocket.OPEN && stream.pcOnline) {
+    sendWsJson({ type: 'mouseup', button })
+  }
 }
 
 function onWindowBlur() {
@@ -753,9 +751,9 @@ function onKeyDown(e: KeyboardEvent) {
     e.preventDefault()
   }
 
-  // Defer standalone Alt/Win modifier presses until combined with another key/click or cleanly
-  // released while focused, preventing phantom Alt/Menu taps when Alt+Tabbing away.
-  if (DEFERRED_MOD_CODES.has(e.code)) {
+  // Defer standalone Alt/Win ONLY when no other key/button is held (e.g. start of Alt+Tab).
+  // If Shift/Ctrl is already pressed (such as Shift+Alt language switch), send Alt immediately.
+  if (DEFERRED_MOD_CODES.has(e.code) && pressedKeys.size === 0 && pressedButtons.size === 0) {
     if (!e.repeat && !pressedKeys.has(e.code)) {
       pendingMods.set(e.code, e.keyCode)
     }
@@ -782,6 +780,8 @@ function onKeyUp(e: KeyboardEvent) {
     }
     return
   }
+
+  flushPendingMods()
 
   // Never forward stray modifier keyups (especially ContextMenu VK_APPS) we never pressed.
   if (MODIFIER_CODES.has(e.code) && !pressedKeys.has(e.code)) {
@@ -843,6 +843,7 @@ onMounted(async () => {
   }
 
   window.addEventListener('blur', onWindowBlur)
+  window.addEventListener('pointerup', onGlobalPointerUp)
   window.addEventListener('resize', onViewportResize)
   document.addEventListener('fullscreenchange', onFullscreenChange)
   document.addEventListener('visibilitychange', onVisibilityChange)
@@ -1147,6 +1148,7 @@ onMounted(async () => {
 onUnmounted(() => {
   unmounted = true
   window.removeEventListener('blur', onWindowBlur)
+  window.removeEventListener('pointerup', onGlobalPointerUp)
   window.removeEventListener('resize', onViewportResize)
   document.removeEventListener('fullscreenchange', onFullscreenChange)
   document.removeEventListener('visibilitychange', onVisibilityChange)

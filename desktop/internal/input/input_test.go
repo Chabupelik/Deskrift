@@ -3,6 +3,7 @@ package input
 import (
 	"runtime"
 	"testing"
+	"time"
 	"unsafe"
 
 	"deskrift/internal/monitor"
@@ -81,5 +82,23 @@ func TestMouseCoordinateScalingAndBlurRelease(t *testing.T) {
 	h.mu.Unlock()
 	if afterX != -1280 || afterY != 720 {
 		t.Fatalf("mouseup without coords changed cursor to (%d, %d)", afterX, afterY)
+	}
+}
+
+func TestMouseClickMinHoldAndMoveFlag(t *testing.T) {
+	h := New()
+	h.SetMonitor(monitor.Monitor{Width: 1920, Height: 1080})
+	if !h.mouseMove(500, 500, 1920, 1080) {
+		t.Fatalf("expected initial mouseMove to report moved=true")
+	}
+	if h.mouseMove(500, 500, 1920, 1080) {
+		t.Fatalf("expected repeated mouseMove at same coords to report moved=false")
+	}
+
+	t0 := time.Now()
+	h.recordMouseDown("left")
+	h.ensureMinClickHold("left")
+	if elapsed := time.Since(t0); elapsed < 12*time.Millisecond {
+		t.Fatalf("expected ensureMinClickHold to enforce click pulse width, got %v", elapsed)
 	}
 }

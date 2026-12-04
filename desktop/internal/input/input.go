@@ -221,17 +221,21 @@ type InputEvent struct {
 	Text    string `json:"text,omitempty"`
 }
 
+const minClickHoldDuration = 16 * time.Millisecond
+
 type Handler struct {
 	mu             sync.Mutex
 	lastX          int
 	lastY          int
+	lastDownAt     map[string]time.Time
 	currentMonitor monitor.Monitor
 }
 
 func New() *Handler {
 	return &Handler{
-		lastX: -1,
-		lastY: -1,
+		lastX:      -1,
+		lastY:      -1,
+		lastDownAt: make(map[string]time.Time, 3),
 	}
 }
 
@@ -258,15 +262,22 @@ func (h *Handler) HandleEvent(event *InputEvent) {
 			h.mouseMove(*event.X, *event.Y, event.SW, event.SH)
 		}
 	case "mousedown":
+		moved := false
 		if event.X != nil && event.Y != nil {
-			h.mouseMove(*event.X, *event.Y, event.SW, event.SH)
+			moved = h.mouseMove(*event.X, *event.Y, event.SW, event.SH)
 		}
+		if moved {
+			// Give target window hover/hit-test a brief beat when cursor jumped cleanly on click.
+			time.Sleep(2 * time.Millisecond)
+		}
+		h.recordMouseDown(event.Button)
 		h.mouseClick(event.Button, true)
 	case "mouseup":
 		// Only move cursor if coordinates were actually sent (blur releases omit X/Y).
 		if event.X != nil && event.Y != nil {
 			h.mouseMove(*event.X, *event.Y, event.SW, event.SH)
 		}
+		h.ensureMinClickHold(event.Button)
 		h.mouseClick(event.Button, false)
 	case "wheel":
 		if event.Delta != 0 {
@@ -287,7 +298,31 @@ func (h *Handler) HandleEvent(event *InputEvent) {
 	}
 }
 
-func (h *Handler) mouseMove(x, y, srcW, srcH int) {
+func (h *Handler) recordMouseDown(button string) {
+	h.mu.Lock()
+	if h.lastDownAt == nil {
+		h.lastDownAt = make(map[string]time.Time, 3)
+	}
+	h.lastDownAt[button] = time.Now()
+	h.mu.Unlock()
+}
+
+func (h *Handler) ensureMinClickHold(button string) {
+	h.mu.Lock()
+	downAt, ok := h.lastDownAt[button]
+	if ok {
+		delete(h.lastDownAt, button)
+	}
+	h.mu.Unlock()
+	if !ok {
+		return
+	}
+	if elapsed := time.Since(downAt); elapsed < minClickHoldDuration {
+		time.Sleep(minClickHoldDuration - elapsed)
+	}
+}
+
+func (h *Handler) mouseMove(x, y, srcW, srcH int) bool {
 	h.mu.Lock()
 	mon := h.currentMonitor
 	if mon.Width <= 0 {
@@ -324,13 +359,14 @@ func (h *Handler) mouseMove(x, y, srcW, srcH int) {
 
 	if h.lastX == realX && h.lastY == realY {
 		h.mu.Unlock()
-		return
+		return false
 	}
 	h.lastX = realX
 	h.lastY = realY
 	h.mu.Unlock()
 
 	_, _, _ = procSetCursorPos.Call(uintptr(realX), uintptr(realY))
+	return true
 }
 
 func sendMouseInput(flags uint32, mouseData uint32) {
