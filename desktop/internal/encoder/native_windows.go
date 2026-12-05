@@ -48,12 +48,12 @@ type nativeFrameInfo struct {
 }
 
 var (
-	dllOnce          sync.Once
-	dllLoadErr       error
-	mediaDLL         *windows.DLL
-	procSessCreate   *windows.Proc
-	procSessNext     *windows.Proc
-	procSessDestroy  *windows.Proc
+	dllOnce         sync.Once
+	dllLoadErr      error
+	mediaDLL        *windows.DLL
+	procSessCreate  *windows.Proc
+	procSessNext    *windows.Proc
+	procSessDestroy *windows.Proc
 )
 
 func ensureMediaDLL() error {
