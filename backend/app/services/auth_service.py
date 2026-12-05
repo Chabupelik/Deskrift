@@ -51,9 +51,11 @@ class AuthService:
         return LoginInitResponse(login_id=login_id, expires_in=expires_in)
 
     async def _clear_pending_for_login(self, login_id: str) -> str | None:
-        login_ip = await self.redis.get(f"login_ip:{login_id}")
-        if login_ip:
-            await self.redis.delete(f"pending_login_request:{login_ip}")
+        raw_ip = await self.redis.get(f"login_ip:{login_id}")
+        if not raw_ip:
+            return None
+        login_ip = raw_ip.decode("utf-8") if isinstance(raw_ip, bytes) else str(raw_ip)
+        await self.redis.delete(f"pending_login_request:{login_ip}")
         return login_ip
 
     async def check_login(
