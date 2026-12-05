@@ -42,8 +42,15 @@ func TestNativeEncoderCaptureAndIDR(t *testing.T) {
 	defer cancel()
 
 	if err := enc.StartWithContext(ctx, "medium", 0, 0, 0, 0, 0); err != nil {
-		// Non-interactive service/sandbox sessions without a desktop station deny both DXGI and BitBlt.
-		if strings.Contains(err.Error(), "err=5") || strings.Contains(err.Error(), "E_ACCESSDENIED") || strings.Contains(err.Error(), "0x80070005") {
+		// Non-interactive service/CI sessions without an attached desktop station deny DXGI and/or BitBlt.
+		msg := err.Error()
+		if strings.Contains(msg, "err=5") ||
+			strings.Contains(msg, "err=6") ||
+			strings.Contains(msg, "E_ACCESSDENIED") ||
+			strings.Contains(msg, "0x80070005") ||
+			strings.Contains(msg, "0x887a0004") ||
+			strings.Contains(msg, "GetDC(NULL) failed") ||
+			strings.Contains(msg, "Invalid GDI capture dimensions") {
 			t.Skipf("non-interactive desktop session cannot capture screen: %v", err)
 		}
 		t.Fatalf("StartWithContext failed: %v", err)
