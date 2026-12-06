@@ -119,6 +119,7 @@ Self-hosted система удалённого рабочего стола дл
 ├── docker-compose.yml    # Redis + backend (127.0.0.1:5060 -> 8000)
 ├── Dockerfile            # Сборка backend-образа на python:3.12-slim
 ├── requirements.txt      # Python-зависимости сервера
+├── requirements-dev.txt  # Dev-зависимости (ruff, mypy, pre-commit)
 └── .env.example          # Шаблон переменных окружения
 ```
 

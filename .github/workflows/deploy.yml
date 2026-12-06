@@ -24,10 +24,12 @@ jobs:
         with:
           python-version: "3.12"
           cache: "pip"
-          cache-dependency-path: "requirements.txt"
+          cache-dependency-path: |
+            requirements.txt
+            requirements-dev.txt
 
       - name: Install backend dependencies & linters
-        run: pip install -q -r requirements.txt ruff mypy
+        run: pip install -q -r requirements.txt -r requirements-dev.txt
 
       - name: ruff check & format
         run: |
