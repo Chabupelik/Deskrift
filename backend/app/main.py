@@ -6,14 +6,14 @@ import sys
 import time
 from contextlib import asynccontextmanager
 
-from fastapi import FastAPI, Request, Response, status
+from fastapi import Depends, FastAPI, Request, Response, status
 from fastapi.exceptions import RequestValidationError
 from fastapi.middleware.cors import CORSMiddleware
 from fastapi.responses import JSONResponse
 from pydantic import ValidationError
 from starlette.exceptions import HTTPException as StarletteHTTPException
 
-from app.api.dependencies import get_client_ip
+from app.api.dependencies import get_client_ip, verify_internal_access
 from app.api.v1 import auth, stream
 from app.core.config import get_settings
 from app.db.redis import RedisClient, close_redis_pool, get_raw_redis_client
@@ -38,8 +38,40 @@ def _mask_query(query: str) -> str:
     return _SENSITIVE_PARAMS.sub(r"\1***", query)
 
 
+_SILENT_PROBE_PATHS = frozenset({"/health", "/ready"})
+
+
+class _HealthProbeAccessFilter(logging.Filter):
+    """Drop successful /health and /ready records from uvicorn.access."""
+
+    def filter(self, record: logging.LogRecord) -> bool:
+        args = record.args
+        if isinstance(args, tuple) and len(args) >= 5:
+            raw_path = str(args[2]).split("?", 1)[0]
+            if raw_path in _SILENT_PROBE_PATHS:
+                try:
+                    if int(args[4]) < 400:
+                        return False
+                except (TypeError, ValueError):
+                    pass
+        return True
+
+
+def _install_access_log_filter() -> None:
+    access_logger = logging.getLogger("uvicorn.access")
+    if not any(
+        isinstance(existing, _HealthProbeAccessFilter)
+        for existing in access_logger.filters
+    ):
+        access_logger.addFilter(_HealthProbeAccessFilter())
+
+
+_install_access_log_filter()
+
+
 @asynccontextmanager
 async def lifespan(app: FastAPI):
+    _install_access_log_filter()
     try:
         await get_raw_redis_client().ping()
         logger.info("Redis connection established successfully")
@@ -84,11 +116,11 @@ app.add_middleware(
 
 @app.middleware("http")
 async def log_requests_middleware(request: Request, call_next):
-    if request.url.path in ("/api/ping", "/health"):
-        return await call_next(request)
-
     start_time = time.time()
     response: Response = await call_next(request)
+    if request.url.path in _SILENT_PROBE_PATHS and response.status_code < 400:
+        return response
+
     process_time_ms = (time.time() - start_time) * 1000
     client_ip = get_client_ip(request)
     url_path = (
@@ -157,10 +189,7 @@ async def global_exception_handler(request: Request, exc: Exception):
     "/health",
     response_model=ResponseOK[dict[str, str]],
     summary="Liveness check",
-)
-@app.get(
-    "/api/ping",
-    summary="Legacy ping check",
+    dependencies=[Depends(verify_internal_access)],
 )
 async def health_check():
     return ResponseOK(data={"message": "API is alive"})
@@ -170,6 +199,7 @@ async def health_check():
     "/ready",
     response_model=ResponseOK[dict[str, str]],
     summary="Readiness check",
+    dependencies=[Depends(verify_internal_access)],
 )
 async def ready_check(
     redis: RedisClient,

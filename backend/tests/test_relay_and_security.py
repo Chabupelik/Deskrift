@@ -1,13 +1,16 @@
 from __future__ import annotations
 
 import asyncio
+import logging
 import sys
 import unittest
 from pathlib import Path
 from types import SimpleNamespace
 from unittest.mock import patch
 
+import httpx
 from fastapi import HTTPException, WebSocketException
+from uvicorn.middleware.proxy_headers import ProxyHeadersMiddleware
 
 BACKEND_DIR = Path(__file__).resolve().parents[1]
 if str(BACKEND_DIR) not in sys.path:
@@ -20,6 +23,8 @@ from app.api.dependencies import (  # noqa: E402
 )
 from app.core.config import Settings  # noqa: E402
 from app.core.security import create_jwt, decode_jwt  # noqa: E402
+from app.db.redis import get_redis  # noqa: E402
+from app.main import app  # noqa: E402
 from app.services.stream_service import StreamService  # noqa: E402
 from app.websocket.manager import MAX_VIDEO_QUEUE, ConnectionManager  # noqa: E402
 
@@ -161,6 +166,197 @@ class TestSecurityChecks(unittest.TestCase):
             with self.assertRaises(ValueError):
                 create_jwt(123)
             self.assertIsNone(decode_jwt("anything"))
+
+
+class _FakeRedis:
+    def __init__(self, *, healthy: bool = True) -> None:
+        self.healthy = healthy
+        self.ping_calls = 0
+
+    async def ping(self) -> bool:
+        self.ping_calls += 1
+        if not self.healthy:
+            raise ConnectionError("Redis unavailable")
+        return True
+
+
+def _build_asgi_app(
+    client_addr: tuple[str, int] | None,
+    *,
+    with_proxy_middleware: bool = False,
+):
+    target_app = (
+        ProxyHeadersMiddleware(app, trusted_hosts="*") if with_proxy_middleware else app
+    )
+
+    async def wrapper(scope, receive, send) -> None:
+        patched_scope = dict(scope)
+        patched_scope["client"] = client_addr
+        await target_app(patched_scope, receive, send)
+
+    return wrapper
+
+
+class TestInternalProbesAndLogging(unittest.IsolatedAsyncioTestCase):
+    async def asyncTearDown(self) -> None:
+        app.dependency_overrides.clear()
+
+    def _client(
+        self,
+        client_addr: tuple[str, int] | None,
+        *,
+        with_proxy_middleware: bool = False,
+    ) -> httpx.AsyncClient:
+        asgi_app = _build_asgi_app(
+            client_addr, with_proxy_middleware=with_proxy_middleware
+        )
+        transport = httpx.ASGITransport(app=asgi_app)
+        return httpx.AsyncClient(transport=transport, base_url="http://testserver")
+
+    async def test_internal_peers_allowed_on_health_and_ready(self) -> None:
+        fake_redis = _FakeRedis(healthy=True)
+        app.dependency_overrides[get_redis] = lambda: fake_redis
+
+        internal_peers = (
+            ("127.0.0.1", 50000),
+            ("::1", 50000),
+            ("::ffff:127.0.0.1", 50000),
+            ("172.18.0.1", 50000),
+            ("10.0.0.5", 50000),
+            ("192.168.1.20", 50000),
+        )
+        for peer in internal_peers:
+            with self.subTest(peer=peer):
+                async with self._client(peer) as client:
+                    health_res = await client.get("/health")
+                    self.assertEqual(health_res.status_code, 200)
+                    self.assertEqual(
+                        health_res.json(),
+                        {"status": "ok", "data": {"message": "API is alive"}},
+                    )
+
+                    ready_res = await client.get("/ready")
+                    self.assertEqual(ready_res.status_code, 200)
+                    self.assertEqual(
+                        ready_res.json(),
+                        {"status": "ok", "data": {"redis": "connected"}},
+                    )
+        self.assertEqual(fake_redis.ping_calls, len(internal_peers))
+
+    async def test_external_and_invalid_peers_forbidden(self) -> None:
+        fake_redis = _FakeRedis(healthy=True)
+        app.dependency_overrides[get_redis] = lambda: fake_redis
+
+        blocked_peers: tuple[tuple[str, int] | None, ...] = (
+            ("203.0.113.42", 50000),
+            ("198.51.100.10", 50000),
+            ("::ffff:203.0.113.42", 50000),
+            ("testclient", 50000),
+            None,
+        )
+        for peer in blocked_peers:
+            with self.subTest(peer=peer):
+                async with self._client(peer) as client:
+                    for path in ("/health", "/ready"):
+                        res = await client.get(path)
+                        self.assertEqual(res.status_code, 403)
+        self.assertEqual(fake_redis.ping_calls, 0)
+
+    async def test_proxied_requests_forbidden_even_from_local_peer(self) -> None:
+        fake_redis = _FakeRedis(healthy=True)
+        app.dependency_overrides[get_redis] = lambda: fake_redis
+
+        proxy_headers_cases = (
+            {"X-Real-IP": "203.0.113.42"},
+            {"X-Real-IP": "127.0.0.1"},
+            {"X-Forwarded-For": "203.0.113.42"},
+            {"X-Forwarded-For": "127.0.0.1, 203.0.113.42"},
+            {"X-Forwarded-For": "127.0.0.1"},
+            {"Forwarded": "for=203.0.113.42"},
+            {"CF-Connecting-IP": "203.0.113.42"},
+            {"True-Client-IP": "203.0.113.42"},
+            {"X-Forwarded-Host": "deskrift.example.com"},
+            {"X-Forwarded-Proto": "https"},
+        )
+        for use_proxy_mw in (False, True):
+            async with self._client(
+                ("127.0.0.1", 50000), with_proxy_middleware=use_proxy_mw
+            ) as client:
+                for headers in proxy_headers_cases:
+                    with self.subTest(use_proxy_mw=use_proxy_mw, headers=headers):
+                        for path in ("/health", "/ready"):
+                            res = await client.get(path, headers=headers)
+                            self.assertEqual(res.status_code, 403)
+        self.assertEqual(fake_redis.ping_calls, 0)
+
+    async def test_ready_returns_503_when_redis_unavailable(self) -> None:
+        app.dependency_overrides[get_redis] = lambda: _FakeRedis(healthy=False)
+        async with self._client(("127.0.0.1", 50000)) as client:
+            with self.assertLogs("deskrift_api", level="ERROR") as logs:
+                res = await client.get("/ready")
+        self.assertEqual(res.status_code, 503)
+        self.assertTrue(any("READY CHECK FAILED" in msg for msg in logs.output))
+
+    async def test_legacy_ping_removed(self) -> None:
+        async with self._client(("127.0.0.1", 50000)) as client:
+            res = await client.get("/api/ping")
+        self.assertEqual(res.status_code, 404)
+
+    async def test_probe_logs_suppressed_only_on_success(self) -> None:
+        app.dependency_overrides[get_redis] = lambda: _FakeRedis(healthy=True)
+        async with self._client(("127.0.0.1", 50000)) as local_client:
+            with self.assertNoLogs("deskrift_api", level="INFO"):
+                self.assertEqual((await local_client.get("/health")).status_code, 200)
+                self.assertEqual((await local_client.get("/ready")).status_code, 200)
+
+        async with self._client(("203.0.113.42", 50000)) as ext_client:
+            with self.assertLogs("deskrift_api", level="INFO") as ext_logs:
+                self.assertEqual((await ext_client.get("/health")).status_code, 403)
+                self.assertEqual((await ext_client.get("/ready")).status_code, 403)
+        self.assertEqual(len(ext_logs.output), 2)
+        self.assertIn('"GET /health" 403', ext_logs.output[0])
+        self.assertIn('"GET /ready" 403', ext_logs.output[1])
+
+        uvicorn_access = logging.getLogger("uvicorn.access")
+        with self.assertNoLogs("uvicorn.access", level="INFO"):
+            uvicorn_access.info(
+                '%s - "%s %s HTTP/%s" %d',
+                "127.0.0.1:1234",
+                "GET",
+                "/health",
+                "1.1",
+                200,
+            )
+            uvicorn_access.info(
+                '%s - "%s %s HTTP/%s" %d',
+                "127.0.0.1:1234",
+                "GET",
+                "/ready?probe=1",
+                "1.1",
+                200,
+            )
+
+        with self.assertLogs("uvicorn.access", level="INFO") as access_logs:
+            uvicorn_access.info(
+                '%s - "%s %s HTTP/%s" %d',
+                "203.0.113.42:1234",
+                "GET",
+                "/health",
+                "1.1",
+                403,
+            )
+            uvicorn_access.info(
+                '%s - "%s %s HTTP/%s" %d', "127.0.0.1:1234", "GET", "/ready", "1.1", 503
+            )
+            uvicorn_access.info(
+                '%s - "%s %s HTTP/%s" %d',
+                "203.0.113.42:1234",
+                "POST",
+                "/api/v1/auth/login",
+                "1.1",
+                200,
+            )
+        self.assertEqual(len(access_logs.output), 3)
 
 
 if __name__ == "__main__":

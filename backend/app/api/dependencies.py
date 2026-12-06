@@ -36,12 +36,57 @@ _TRUSTED_PROXY_NETS = (
 )
 
 
-def _is_trusted_proxy(host: str) -> bool:
+def _parse_ip(
+    host: str | None,
+) -> ipaddress.IPv4Address | ipaddress.IPv6Address | None:
+    if not host:
+        return None
     try:
-        ip = ipaddress.ip_address(host)
-        return any(ip in net for net in _TRUSTED_PROXY_NETS)
+        ip = ipaddress.ip_address(host.strip())
     except ValueError:
-        return False
+        return None
+    if isinstance(ip, ipaddress.IPv6Address) and ip.ipv4_mapped is not None:
+        return ip.ipv4_mapped
+    return ip
+
+
+def _is_internal_ip(host: str | None) -> bool:
+    ip = _parse_ip(host)
+    return ip is not None and any(ip in net for net in _TRUSTED_PROXY_NETS)
+
+
+def _is_trusted_proxy(host: str) -> bool:
+    return _is_internal_ip(host)
+
+
+_PROXY_FORWARDING_HEADERS = (
+    "x-forwarded-for",
+    "x-real-ip",
+    "forwarded",
+    "cf-connecting-ip",
+    "true-client-ip",
+    "x-forwarded-host",
+    "x-forwarded-proto",
+)
+
+
+def verify_internal_access(request: Request) -> None:
+    """Allow access only to direct local/internal requests without reverse-proxy headers."""
+    peer_host = request.client.host if request.client and request.client.host else ""
+    if not _is_internal_ip(peer_host):
+        raise HTTPException(
+            status_code=status.HTTP_403_FORBIDDEN,
+            detail="Forbidden",
+        )
+
+    if any(header in request.headers for header in _PROXY_FORWARDING_HEADERS):
+        raise HTTPException(
+            status_code=status.HTTP_403_FORBIDDEN,
+            detail="Forbidden",
+        )
+
+
+InternalAccess = Annotated[None, Depends(verify_internal_access)]
 
 
 def get_client_ip(request: HTTPConnection) -> str:
