@@ -5,6 +5,9 @@ import (
 	"log"
 	"os"
 	"path/filepath"
+	"time"
+
+	"golang.org/x/sys/windows"
 
 	"deskrift/internal/config"
 	"deskrift/internal/encoder"
@@ -13,6 +16,26 @@ import (
 	"deskrift/internal/relay"
 	"deskrift/internal/ui"
 )
+
+func acquireSingleInstanceMutex() (func(), bool) {
+	name, err := windows.UTF16PtrFromString(`Local\DeskriftAgentMutex`)
+	if err != nil {
+		return func() {}, false
+	}
+	h, err := windows.CreateMutex(nil, false, name)
+	if err == windows.ERROR_ALREADY_EXISTS {
+		if h != 0 {
+			_ = windows.CloseHandle(h)
+		}
+		return nil, true
+	}
+	if err != nil || h == 0 {
+		return func() {}, false
+	}
+	return func() {
+		_ = windows.CloseHandle(h)
+	}, false
+}
 
 func setupLogging() {
 	appData := os.Getenv("APPDATA")
@@ -39,7 +62,23 @@ func main() {
 	trayFlag := flag.Bool("tray", false, "Start minimized to system tray")
 	flag.Parse()
 
+	releaseMutex, alreadyRunning := acquireSingleInstanceMutex()
+	if alreadyRunning {
+		log.Printf("[startup] another Deskrift instance is already running, exiting")
+		return
+	}
+	defer releaseMutex()
+
 	cfg := config.Load()
+	if config.IsElevated() {
+		if synced, err := config.EnsureAutostartSynced(); err != nil {
+			log.Printf("[autostart] sync failed: %v", err)
+		} else if synced {
+			cfg.Autostart = config.IsAutostartEnabled()
+			_ = cfg.Save()
+			log.Printf("[autostart] synchronized Task Scheduler logon task")
+		}
+	}
 
 	inputHandler := input.New()
 	enc := encoder.New()
@@ -47,6 +86,7 @@ func main() {
 
 	win := ui.NewSettingsWindow(cfg, client)
 	trayApp := ui.NewTrayApp(cfg, client, win)
+	win.SetOnAutostartChanged(trayApp.SetAutostartChecked)
 
 	go func() {
 		_ = client.Run()
@@ -62,6 +102,8 @@ func main() {
 		}
 	}
 
+	ui.AllowTaskbarCreatedMessage()
+	ui.WaitForTaskbar(20 * time.Second)
 	trayApp.Run(startMinimized)
 
 	client.Stop()

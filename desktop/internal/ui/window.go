@@ -12,9 +12,12 @@ import (
 )
 
 var (
-	user32                  = syscall.NewLazyDLL("user32.dll")
-	procShowWindow          = user32.NewProc("ShowWindow")
-	procSetForegroundWindow = user32.NewProc("SetForegroundWindow")
+	user32                        = syscall.NewLazyDLL("user32.dll")
+	procShowWindow                = user32.NewProc("ShowWindow")
+	procSetForegroundWindow       = user32.NewProc("SetForegroundWindow")
+	procFindWindow                = user32.NewProc("FindWindowW")
+	procRegisterWindowMessage     = user32.NewProc("RegisterWindowMessageW")
+	procChangeWindowMessageFilter = user32.NewProc("ChangeWindowMessageFilter")
 )
 
 const (
@@ -23,15 +26,16 @@ const (
 )
 
 type SettingsWindow struct {
-	mu           sync.Mutex
-	cfg          *config.Config
-	client       *relay.Client
-	win          *wui.Window
-	txtServer    *wui.EditLine
-	txtSecret    *wui.EditLine
-	chkAutostart *wui.CheckBox
-	lblStatus    *wui.Label
-	isShown      bool
+	mu                 sync.Mutex
+	cfg                *config.Config
+	client             *relay.Client
+	win                *wui.Window
+	txtServer          *wui.EditLine
+	txtSecret          *wui.EditLine
+	chkAutostart       *wui.CheckBox
+	lblStatus          *wui.Label
+	onAutostartChanged func(bool)
+	isShown            bool
 }
 
 func NewSettingsWindow(cfg *config.Config, client *relay.Client) *SettingsWindow {
@@ -120,6 +124,18 @@ func (s *SettingsWindow) initUI() {
 	s.win = win
 }
 
+func (s *SettingsWindow) SetOnAutostartChanged(cb func(bool)) {
+	s.mu.Lock()
+	s.onAutostartChanged = cb
+	s.mu.Unlock()
+}
+
+func (s *SettingsWindow) SetAutostartChecked(enabled bool) {
+	if s.chkAutostart != nil {
+		s.chkAutostart.SetChecked(enabled)
+	}
+}
+
 func (s *SettingsWindow) save() {
 	server := strings.TrimSpace(s.txtServer.Text())
 	secret := strings.TrimSpace(s.txtSecret.Text())
@@ -131,17 +147,50 @@ func (s *SettingsWindow) save() {
 
 	autostart := s.chkAutostart.Checked()
 
+	var autostartErr error
+	if autostart {
+		if !config.IsAutostartSyncedForCurrentExe() {
+			autostartErr = config.SetAutostart(true)
+		}
+	} else {
+		autostartErr = config.SetAutostart(false)
+	}
+
+	if autostartErr != nil {
+		actual := config.IsAutostartEnabled()
+		s.cfg.ServerURL = server
+		s.cfg.PCSecret = secret
+		s.cfg.Autostart = actual
+		s.SetAutostartChecked(actual)
+		_ = s.cfg.Save()
+
+		cfgCopy := *s.cfg
+		s.client.UpdateConfig(&cfgCopy)
+		s.notifyAutostartChanged(actual)
+		wui.MessageBox("Deskrift", "Не удалось изменить автозапуск: "+autostartErr.Error())
+		return
+	}
+
 	s.cfg.ServerURL = server
 	s.cfg.PCSecret = secret
 	s.cfg.Autostart = autostart
 
-	_ = config.SetAutostart(autostart)
 	_ = s.cfg.Save()
+	s.notifyAutostartChanged(autostart)
 
 	cfgCopy := *s.cfg
 	s.client.UpdateConfig(&cfgCopy)
 	wui.MessageBox("Deskrift", "Настройки сохранены")
 	s.Hide()
+}
+
+func (s *SettingsWindow) notifyAutostartChanged(enabled bool) {
+	s.mu.Lock()
+	cb := s.onAutostartChanged
+	s.mu.Unlock()
+	if cb != nil {
+		cb(enabled)
+	}
 }
 
 func (s *SettingsWindow) UpdateStatus(status string) {

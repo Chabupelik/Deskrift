@@ -2,11 +2,8 @@ package config
 
 import (
 	"encoding/json"
-	"fmt"
 	"os"
 	"path/filepath"
-
-	"golang.org/x/sys/windows/registry"
 )
 
 type Config struct {
@@ -49,43 +46,4 @@ func (c *Config) Save() error {
 		return err
 	}
 	return os.WriteFile(path, data, 0644)
-}
-
-func SetAutostart(enable bool) error {
-	k, err := registry.OpenKey(
-		registry.CURRENT_USER,
-		`Software\Microsoft\Windows\CurrentVersion\Run`,
-		registry.SET_VALUE|registry.QUERY_VALUE,
-	)
-	if err != nil {
-		return err
-	}
-	defer k.Close()
-
-	if enable {
-		exePath, err := os.Executable()
-		if err != nil {
-			return err
-		}
-		cmd := fmt.Sprintf(`"%s" --tray`, exePath)
-		return k.SetStringValue("Deskrift", cmd)
-	}
-
-	_ = k.DeleteValue("Deskrift")
-	return nil
-}
-
-func IsAutostartEnabled() bool {
-	k, err := registry.OpenKey(
-		registry.CURRENT_USER,
-		`Software\Microsoft\Windows\CurrentVersion\Run`,
-		registry.QUERY_VALUE,
-	)
-	if err != nil {
-		return false
-	}
-	defer k.Close()
-
-	val, _, err := k.GetStringValue("Deskrift")
-	return err == nil && val != ""
 }
