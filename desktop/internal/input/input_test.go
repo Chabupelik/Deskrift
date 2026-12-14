@@ -102,3 +102,37 @@ func TestMouseClickMinHoldAndMoveFlag(t *testing.T) {
 		t.Fatalf("expected ensureMinClickHold to enforce click pulse width, got %v", elapsed)
 	}
 }
+
+func TestToVirtualDesktopCoord(t *testing.T) {
+	if got := toVirtualDesktopCoord(100, 0, 1); got != 0 {
+		t.Fatalf("span=1 gave %d, want 0", got)
+	}
+	if got := toVirtualDesktopCoord(-5000, -2560, 4480); got != toVirtualDesktopCoord(-2560, -2560, 4480) {
+		t.Fatalf("below-origin clamp mismatch: got %d", got)
+	}
+	if got := toVirtualDesktopCoord(5000, -2560, 4480); got != toVirtualDesktopCoord(-2560+4479, -2560, 4480) {
+		t.Fatalf("above-span clamp mismatch: got %d", got)
+	}
+
+	cases := []struct {
+		origin int
+		span   int
+		rels   []int
+	}{
+		{0, 1920, []int{0, 1, 960, 1919}},
+		{-2560, 4480, []int{0, 1, 2240, 4479}},
+	}
+	for _, tc := range cases {
+		for _, rel := range tc.rels {
+			coord := toVirtualDesktopCoord(tc.origin+rel, tc.origin, tc.span)
+			if coord < 0 || coord > 65535 {
+				t.Fatalf("coord out of [0, 65535]: %d", coord)
+			}
+			// Windows maps [0, 65535] back to [0, span-1] via floor(coord * span / 65536).
+			if back := (int(coord) * tc.span) / 65536; back != rel {
+				t.Fatalf("round-trip mismatch for origin=%d span=%d rel=%d: coord=%d back=%d",
+					tc.origin, tc.span, rel, coord, back)
+			}
+		}
+	}
+}

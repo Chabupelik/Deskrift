@@ -1018,6 +1018,10 @@ onMounted(async () => {
           lastVideoW = 0
           lastVideoH = 0
           showStreamDiagnostic.value = false
+          remoteCursor.value = { x: 0.5, y: 0.5, visible: false, css: 'default' }
+          if (canvas) {
+            canvas.style.cursor = 'default'
+          }
           resetMetrics()
           resetDecoder(activeCodec)
           if (msg.online) {
@@ -1073,10 +1077,12 @@ onMounted(async () => {
             q: decoder ? decoder.decodeQueueSize : 0,
           })
         } else if (msg.type === 'cursor') {
-          if (msg.css && canvas) {
-            canvas.style.cursor = msg.css
-            remoteCursor.value.css = msg.css
+          const rawCss = typeof msg.css === 'string' ? msg.css : 'default'
+          const safeLocalCss = rawCss && rawCss !== 'none' ? rawCss : 'default'
+          if (canvas) {
+            canvas.style.cursor = safeLocalCss
           }
+          remoteCursor.value.css = safeLocalCss
           if (typeof msg.x === 'number' && typeof msg.y === 'number') {
             remoteCursor.value.x = Math.max(0, Math.min(1, msg.x))
             remoteCursor.value.y = Math.max(0, Math.min(1, msg.y))

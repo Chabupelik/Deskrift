@@ -18,7 +18,11 @@ import (
 )
 
 func acquireSingleInstanceMutex() (func(), bool) {
-	name, err := windows.UTF16PtrFromString(`Local\DeskriftAgentMutex`)
+	return acquireNamedMutex(`Local\DeskriftAgentMutex`)
+}
+
+func acquireNamedMutex(mutexName string) (func(), bool) {
+	name, err := windows.UTF16PtrFromString(mutexName)
 	if err != nil {
 		return func() {}, false
 	}

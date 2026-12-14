@@ -16,6 +16,7 @@ var (
 
 	procSetCursorPos     = user32.NewProc("SetCursorPos")
 	procSendInput        = user32.NewProc("SendInput")
+	procGetSystemMetrics = user32.NewProc("GetSystemMetrics")
 	procMapVirtualKey    = user32.NewProc("MapVirtualKeyW")
 	procOpenClipboard    = user32.NewProc("OpenClipboard")
 	procCloseClipboard   = user32.NewProc("CloseClipboard")
@@ -33,14 +34,22 @@ const (
 	inputMouse    = 0
 	inputKeyboard = 1
 
-	mouseeventfLeftdown   = 0x0002
-	mouseeventfLeftup     = 0x0004
-	mouseeventfRightdown  = 0x0008
-	mouseeventfRightup    = 0x0010
-	mouseeventfMiddledown = 0x0020
-	mouseeventfMiddleup   = 0x0040
-	mouseeventfWheel      = 0x0800
-	mouseeventfHWheel     = 0x1000
+	mouseeventfMove        = 0x0001
+	mouseeventfLeftdown    = 0x0002
+	mouseeventfLeftup      = 0x0004
+	mouseeventfRightdown   = 0x0008
+	mouseeventfRightup     = 0x0010
+	mouseeventfMiddledown  = 0x0020
+	mouseeventfMiddleup    = 0x0040
+	mouseeventfWheel       = 0x0800
+	mouseeventfHWheel      = 0x1000
+	mouseeventfVirtualDesk = 0x4000
+	mouseeventfAbsolute    = 0x8000
+
+	smXVirtualScreen  = 76
+	smYVirtualScreen  = 77
+	smCXVirtualScreen = 78
+	smCYVirtualScreen = 79
 
 	keyeventfExtendedkey = 0x0001
 	keyeventfKeyup       = 0x0002
@@ -365,8 +374,47 @@ func (h *Handler) mouseMove(x, y, srcW, srcH int) bool {
 	h.lastY = realY
 	h.mu.Unlock()
 
-	_, _, _ = procSetCursorPos.Call(uintptr(realX), uintptr(realY))
+	sendMouseMove(realX, realY)
 	return true
+}
+
+func toVirtualDesktopCoord(val, origin, span int) int32 {
+	if span <= 1 {
+		return 0
+	}
+	rel := val - origin
+	if rel < 0 {
+		rel = 0
+	} else if rel >= span {
+		rel = span - 1
+	}
+	coord := (rel*65536 + 32768) / span
+	if coord < 0 {
+		coord = 0
+	} else if coord > 65535 {
+		coord = 65535
+	}
+	return int32(coord)
+}
+
+func sendMouseMove(realX, realY int) {
+	vx, _, _ := procGetSystemMetrics.Call(smXVirtualScreen)
+	vy, _, _ := procGetSystemMetrics.Call(smYVirtualScreen)
+	vw, _, _ := procGetSystemMetrics.Call(smCXVirtualScreen)
+	vh, _, _ := procGetSystemMetrics.Call(smCYVirtualScreen)
+
+	if int(int32(vw)) > 0 && int(int32(vh)) > 0 {
+		inp := winMouseInput{
+			inputType: inputMouse,
+			mi: mouseInput{
+				dx:      toVirtualDesktopCoord(realX, int(int32(vx)), int(int32(vw))),
+				dy:      toVirtualDesktopCoord(realY, int(int32(vy)), int(int32(vh))),
+				dwFlags: mouseeventfMove | mouseeventfAbsolute | mouseeventfVirtualDesk,
+			},
+		}
+		_, _, _ = procSendInput.Call(1, uintptr(unsafe.Pointer(&inp)), unsafe.Sizeof(inp))
+	}
+	_, _, _ = procSetCursorPos.Call(uintptr(realX), uintptr(realY))
 }
 
 func sendMouseInput(flags uint32, mouseData uint32) {

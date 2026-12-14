@@ -8,11 +8,13 @@ import (
 var (
 	user32            = syscall.NewLazyDLL("user32.dll")
 	procGetCursorInfo = user32.NewProc("GetCursorInfo")
+	procGetCursorPos  = user32.NewProc("GetCursorPos")
 	procLoadCursorW   = user32.NewProc("LoadCursorW")
 )
 
 const (
-	cursorShowing = 0x00000001
+	cursorShowing    = 0x00000001
+	cursorSuppressed = 0x00000002
 
 	idcArrow       = 32512
 	idcIBeam       = 32513
@@ -36,6 +38,11 @@ type cursorInfo struct {
 	hCursor uintptr
 	ptX     int32
 	ptY     int32
+}
+
+type winPoint struct {
+	x int32
+	y int32
 }
 
 type State struct {
@@ -76,27 +83,45 @@ func init() {
 	}
 }
 
+func stateFromInfo(info cursorInfo, lookup func(uintptr) (string, bool)) State {
+	if info.flags&cursorShowing != 0 || info.flags&cursorSuppressed != 0 {
+		css := "default"
+		if info.hCursor != 0 && lookup != nil {
+			if found, ok := lookup(info.hCursor); ok {
+				css = found
+			}
+		}
+		return State{
+			CSS:     css,
+			X:       info.ptX,
+			Y:       info.ptY,
+			Visible: true,
+		}
+	}
+	return State{
+		CSS:     "none",
+		X:       info.ptX,
+		Y:       info.ptY,
+		Visible: false,
+	}
+}
+
 // GetState returns the current system cursor CSS name, visibility, and physical coordinates.
 func GetState() State {
 	var info cursorInfo
 	info.cbSize = uint32(unsafe.Sizeof(info))
 	ret, _, _ := procGetCursorInfo.Call(uintptr(unsafe.Pointer(&info)))
 	if ret == 0 {
+		var pt winPoint
+		if ok, _, _ := procGetCursorPos.Call(uintptr(unsafe.Pointer(&pt))); ok != 0 {
+			return State{CSS: "default", X: pt.x, Y: pt.y, Visible: true}
+		}
 		return State{CSS: "default", Visible: true}
 	}
-	if info.flags&cursorShowing == 0 {
-		return State{CSS: "none", X: info.ptX, Y: info.ptY, Visible: false}
-	}
-	css := "default"
-	if found, ok := stdCursors[info.hCursor]; ok {
-		css = found
-	}
-	return State{
-		CSS:     css,
-		X:       info.ptX,
-		Y:       info.ptY,
-		Visible: true,
-	}
+	return stateFromInfo(info, func(h uintptr) (string, bool) {
+		css, ok := stdCursors[h]
+		return css, ok
+	})
 }
 
 // GetCSS returns the CSS cursor name for the current system cursor.
