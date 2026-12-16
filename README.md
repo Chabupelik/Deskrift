@@ -1,16 +1,18 @@
 # Deskrift
 
-Self-hosted система удалённого рабочего стола для Windows с доступом через браузер. Экран захватывается и кодируется в H.264 нативными средствами Windows (NVENC или встроенный OpenH264), передаётся по WebSocket через свой relay-сервер и декодируется в браузере через WebCodecs API без WebRTC, расширений и внешних зависимостей вроде `ffmpeg.exe`.
+**English** | [Русский](README.ru.md)
 
-Авторизация в веб-интерфейсе работает через подтверждение входа в Telegram-боте без постоянных пользовательских паролей.
+A self-hosted remote desktop system for Windows accessible through a web browser. The screen is captured and H.264-encoded natively on Windows (NVENC or built-in OpenH264), streamed over WebSocket through a custom relay server, and decoded in the browser via the WebCodecs API without WebRTC, browser extensions, or external dependencies like `ffmpeg.exe`.
+
+Web authentication uses confirmation via a Telegram bot with no permanent user passwords.
 
 ---
 
-## Архитектура
+## Architecture
 
-Проект состоит из трёх частей: **Desktop Agent** (Windows), **Relay Backend** (Python/FastAPI + Redis на VPS) и **Web Client** (Vue 3 SPA).
+The project consists of three components: **Desktop Agent** (Windows), **Relay Backend** (Python/FastAPI + Redis on a VPS), and **Web Client** (Vue 3 SPA).
 
-```
+```text
 ┌────────────────────────────────────────────────────────────────────────┐
 │                            Web Client (SPA)                            │
 │          Vue 3 + TypeScript  │  WebCodecs VideoDecoder  │  Canvas      │
@@ -20,123 +22,125 @@ Self-hosted система удалённого рабочего стола дл
 │                       Relay Server (FastAPI, VPS)                      │
 │  ┌──────────────────────────────────────────────────────────────────┐  │
 │  │ Stream Service (/ws/browser <-> /ws/pc)                          │  │
-│  │ Приоритетная очередь: текст/ввод вперед видео, авто-запрос IDR   │  │
+│  │ Priority queue: text/input ahead of video, auto IDR requests     │  │
 │  ├──────────────────────────────────────────────────────────────────┤  │
-│  │ Auth & Telegram Bot API (Webhook + httpx, SSE статус входа)      │  │
+│  │ Auth & Telegram Bot API (Webhook + httpx, SSE login status)      │  │
 │  └────────────────────────────────┬─────────────────────────────────┘  │
 └───────────────────────────────────┼────────────────────────────────────┘
                                     │
 ┌───────────────────────────────────▼────────────────────────────────────┐
 │                                Redis 7                                 │
-│             Состояние сессий, одноразовые токены, rate-limit           │
+│             Session state, one-time tokens, rate limiting              │
 └────────────────────────────────────────────────────────────────────────┘
                                     ▲
                                     │ WSS (/ws/pc?token=...)
 ┌───────────────────────────────────┴────────────────────────────────────┐
 │                        Desktop Agent (Windows)                         │
 │  ┌──────────────────────────────────────────────────────────────────┐  │
-│  │ Go Host: System Tray, окно настроек (wui), переподключение WS    │  │
+│  │ Go Host: System Tray, settings window (wui), WS auto-reconnect   │  │
 │  ├──────────────────────────────────────────────────────────────────┤  │
 │  │ Capture (deskrift_media.dll): DXGI Duplication / GDI BitBlt      │  │
 │  ├──────────────────────────────────────────────────────────────────┤  │
-│  │ Encoder: NVENC (D3D11 VRAM) или статический OpenH264 (CPU)       │  │
+│  │ Encoder: NVENC (D3D11 VRAM) or static OpenH264 (CPU)             │  │
 │  ├──────────────────────────────────────────────────────────────────┤  │
-│  │ Input (Win32): SendInput, SetCursorPos, MapVirtualKeyW, буфер    │  │
+│  │ Input (Win32): SendInput, SetCursorPos, MapVirtualKeyW, clipboard│  │
 │  └──────────────────────────────────────────────────────────────────┘  │
 └────────────────────────────────────────────────────────────────────────┘
 ```
 
-### Потоки данных и почему используется WebSocket + WebCodecs
-* **Транспорт:** видео и ввод идут по обычному TLS/WebSocket поверх порта `443`, поэтому соединение работает даже в сетях и приватных браузерах, где заблокирован WebRTC/UDP.
-* **Разделение очередей:** управляющие сообщения (мышь, клавиатура, курсор, переключение мониторов) отправляются по отдельному приоритетному каналу и не встают в очередь за видеокадрами.
-* **Защита от накопления задержки:** при переполнении буфера на агенте, сервере или в браузере устаревшие дельта-кадры отбрасываются с немедленным запросом ключевого кадра (`request_keyframe` -> `FORCEIDR`), не дожидаясь следующего планового GOP.
+### Data Flow & Why WebSocket + WebCodecs
+* **Transport:** Video and input travel over standard TLS/WebSocket on port `443`, allowing connections even on networks and privacy-hardened browsers where WebRTC/UDP is blocked.
+* **Separate Queues:** Control messages (mouse, keyboard, cursor, monitor switching) use a dedicated priority channel so they never queue behind video frames.
+* **Latency Buildup Protection:** If buffers back up on the agent, server, or browser, stale delta frames are dropped and a keyframe is immediately requested (`request_keyframe` -> `FORCEIDR`) instead of waiting for the next scheduled GOP.
 
 ---
 
-## Видеопайплайн
+## Video Pipeline
 
-1. **Ожидание (Standby):**
-   * Пока браузерная сессия не открыта, захват и кодирование остановлены.
-   * Стрим запускается по команде `start_stream` и останавливается по `stop_stream`.
+1. **Standby:**
+   * When no browser session is open, screen capture and encoding are paused.
+   * Streaming starts on `start_stream` and stops on `stop_stream`.
 
-2. **Захват экрана (`deskrift_media.dll`):**
-   * **Основной путь:** DXGI Desktop Duplication API (`IDXGIOutputDuplication::AcquireNextFrame`) с выбором нужного монитора по `DesktopCoordinates`.
-   * **Резервный путь:** GDI `BitBlt` через верхне-ориентированный `DIBSection` — включается автоматически, если DXGI недоступен (например, в Windows Sandbox, VM или по RDP), с отслеживанием изменения разрешения окна.
-   * **Пропуск простоя и тайминг:** неизменные кадры не кодируются и не передаются; частота выравнивается через `CreateWaitableTimerExW` (`CREATE_WAITABLE_TIMER_HIGH_RESOLUTION`).
+2. **Screen Capture (`deskrift_media.dll`):**
+   * **Primary Path:** DXGI Desktop Duplication API (`IDXGIOutputDuplication::AcquireNextFrame`) targeting the selected monitor via `DesktopCoordinates`.
+   * **Fallback Path:** GDI `BitBlt` with a top-down `DIBSection` — engaged automatically when DXGI is unavailable (e.g., Windows Sandbox, VMs, or RDP sessions), tracking resolution changes dynamically.
+   * **Idle Skipping & Pacing:** Unchanged frames are neither encoded nor transmitted; frame pacing is aligned with `CreateWaitableTimerExW` (`CREATE_WAITABLE_TIMER_HIGH_RESOLUTION`).
 
-3. **Кодирование (H.264 Baseline без B-кадров):**
-   * **NVIDIA GPU (`dxgi+nvenc`):** кодирование напрямую из D3D11-текстуры в VRAM через `nvEncodeAPI64.dll` (Preset P1, tuning `ULTRA_LOW_LATENCY`, `frameIntervalP=1`, Spatial AQ, ограниченный maxQP, `repeatSPSPPS=1`). При даунскейле используется аппаратный `ID3D11VideoProcessor`.
-   * **Без NVIDIA GPU (`dxgi+openh264` / `gdi+openh264`):** встроенный статически собранный OpenH264 в режиме `SCREEN_CONTENT_REAL_TIME` с фиксированными слайсами и билинейным масштабированием `BGRA -> I420`.
+3. **Encoding (H.264 Baseline, No B-Frames):**
+   * **NVIDIA GPU (`dxgi+nvenc`):** Direct encoding from a D3D11 VRAM texture via `nvEncodeAPI64.dll` (Preset P1, `ULTRA_LOW_LATENCY` tuning, `frameIntervalP=1`, Spatial AQ, capped maxQP, `repeatSPSPPS=1`). Downscaling uses the hardware `ID3D11VideoProcessor`.
+   * **Non-NVIDIA (`dxgi+openh264` / `gdi+openh264`):** Built-in statically linked OpenH264 running in `SCREEN_CONTENT_REAL_TIME` mode with fixed slices and bilinear `BGRA -> I420` scaling.
 
-4. **Упаковка и декодирование:**
-   * Медиамодуль `deskrift_media.dll` встроен в `deskrift.exe` через `//go:embed` и распаковывается по SHA-256 в `%APPDATA%\Deskrift\`.
-   * Каждый кадр передаётся в WebSocket как бинарный пакет `[0x01/0x00, ...Annex B]`, а браузер декодирует его через WebCodecs `VideoDecoder` (`optimizeForLatency: true`) и рисует на HTML5 `<canvas>`.
-
----
-
-## Ввод, мониторы и веб-интерфейс
-
-* **Координаты и DPI:** агент включает per-monitor DPI awareness (`SetProcessDpiAwarenessContext`), а клики и движения мыши масштабируются в виртуальные координаты выбранного монитора (`SetCursorPos` + `SendInput`). Движения мыши агрегируются на клиенте с шагом ~8 мс (~125 Гц).
-* **Удалённый курсор:** агент передаёт положение и системную форму курсора (обычный, текст, рука, перекрестие) для отрисовки поверх потока в браузере; отображение можно включать и выключать в панели.
-* **Клавиатура:** события транслируются по физическому положению клавиши (`KeyboardEvent.code`) в скан-коды через `MapVirtualKeyW` и `SendInput` (`KEYEVENTF_EXTENDEDKEY`), что работает независимо от текущей раскладки. Модификаторы `Alt`/`Win` буферизуются до комбинации или отпускания, чтобы при локальном `Alt+Tab` на удалённый ПК не улетали лишние нажатия и контекстное меню.
-* **Буфер обмена:** по `Ctrl+Shift+V` текст из локального буфера отправляется на ПК в системный буфер Windows (`OpenClipboard` / `SetClipboardData`) и вставляется как `Ctrl+V`.
-* **Панель управления в браузере:**
-  * Переключение качества (`Макс 10M` / `Среднее 4M` / `720p 2M`) и FPS (`60` / `30` / `24` / `15`) на лету с сохранением в `localStorage`.
-  * Кнопка переключения мониторов (если их несколько) и полноэкранный режим (`Keyboard.lock`, где поддерживается).
-  * Перетаскиваемая и сворачиваемая панель управления (не мешает нажимать элементы интерфейса в углах окна).
-  * Живой счётчик FPS и суммарного трафика (приём/отдача в КБ/с, оценка МБ/мин, всего за сессию) по клику на бейдж.
+4. **Packaging & Decoding:**
+   * `deskrift_media.dll` is embedded inside `deskrift.exe` via `//go:embed` and extracted with SHA-256 verification into `%APPDATA%\Deskrift\`.
+   * Each frame is sent over WebSocket as a binary packet `[0x01/0x00, ...Annex B]`, decoded in the browser by WebCodecs `VideoDecoder` (`optimizeForLatency: true`), and rendered onto an HTML5 `<canvas>`.
 
 ---
 
-## Безопасность и авторизация
+## Input, Monitors, and Web UI
 
-* **Вход через Telegram:** при открытии страницы входа создаётся временная заявка (TTL 120 с), клиент подписывается на её статус по SSE (`/api/v1/auth/login/{login_id}/events`), а бот отправляет сообщение владельцу с IP, временем и кнопками подтверждения/блокировки. После подтверждения выдаётся одноразовый токен доступа, который отзывается при закрытии WebSocket-сессии.
-* **Ограничение запросов и IP:** rate-limiting реализован в Redis; заголовки `X-Real-IP` / `X-Forwarded-For` учитываются только при подключении через доверенные локальные/приватные адреса прокси.
-* **Авторизация агента:** десктопное приложение подключается к `/ws/pc` по `PC_SECRET`.
+* **Coordinates & DPI:** The agent enables per-monitor DPI awareness (`SetProcessDpiAwarenessContext`) and scales mouse clicks/moves into virtual coordinates of the selected monitor (`SetCursorPos` + `SendInput`). Mouse movements are batched client-side every ~8 ms (~125 Hz).
+* **Remote Cursor:** The agent streams cursor position and system cursor shape (arrow, text, pointer, crosshair) for rendering over the video stream; cursor rendering can be toggled in the toolbar.
+* **Keyboard:** Key events map physical key locations (`KeyboardEvent.code`) to scan codes via `MapVirtualKeyW` and `SendInput` (`KEYEVENTF_EXTENDEDKEY`), working independently of the active keyboard layout. `Alt`/`Win` modifiers are buffered until combined or released so local `Alt+Tab` switches do not leak stray key presses or context menus to the remote PC.
+* **Clipboard:** Pressing `Ctrl+Shift+V` sends local clipboard text to the Windows clipboard (`OpenClipboard` / `SetClipboardData`) and pastes it with `Ctrl+V`.
+* **In-Browser Control Bar:**
+  * On-the-fly quality (`Макс 10M` / `Среднее 4M` / `720p 2M`) and FPS (`60` / `30` / `24` / `15`) selectors persisted in `localStorage`.
+  * Monitor switcher (for multi-monitor setups) and fullscreen mode (`Keyboard.lock` where supported).
+  * Draggable, collapsible toolbar that stays out of the way of corner UI elements.
+  * Live FPS and total throughput badge (RX/TX KB/s, estimated MB/min, session total on click).
 
 ---
 
-## Стек технологий
+## Security and Authentication
 
-| Компонент | Технологии |
+* **Telegram Login:** Opening the login page creates a short-lived request (120s TTL), the client subscribes to status updates over SSE (`/api/v1/auth/login/{login_id}/events`), and the bot notifies the owner with IP, timestamp, and approve/block buttons. Once approved, a one-time access token is issued and revoked as soon as the WebSocket session closes.
+* **Rate Limiting & IP:** Rate limiting runs in Redis; `X-Real-IP` / `X-Forwarded-For` headers are honored only when requests arrive from trusted local/private proxy addresses.
+* **Agent Auth:** The desktop client authenticates to `/ws/pc` using `PC_SECRET`.
+
+---
+
+## Technology Stack
+
+| Component | Technologies |
 |---|---|
 | **Desktop Agent** | Go (`go.mod`: 1.26, `x/sys`, `gorilla/websocket`, `gonutz/wui/v2`, `energye/systray`), Win32 API |
-| **Нативный медиа-движок** | C++17 (`deskrift_media.dll`), D3D11 / DXGI Desktop Duplication, GDI `BitBlt`, NVENC SDK, статический OpenH264 |
+| **Native Media Engine** | C++17 (`deskrift_media.dll`), D3D11 / DXGI Desktop Duplication, GDI `BitBlt`, NVENC SDK, static OpenH264 |
 | **Web Frontend** | Vue 3, TypeScript, Vite, Pinia, Vue Router, WebCodecs API, HTML5 Canvas |
 | **Relay Backend** | Python 3.12, FastAPI, Uvicorn, `httpx`, `pyjwt`, `pydantic-settings`, `websockets` |
-| **Хранилище** | Redis 7 |
-| **Инфраструктура** | Docker, Docker Compose, reverse proxy (Nginx) |
+| **Storage** | Redis 7 |
+| **Infrastructure** | Docker, Docker Compose, reverse proxy (Nginx) |
 
 ---
 
-## Структура репозитория
+## Repository Structure
 
 ```text
 .
-├── backend/              # FastAPI сервер, auth/stream сервисы, WS-менеджер и тесты
-├── desktop/              # Windows-агент на Go и нативный C++ модуль (desktop/native)
-├── frontend/             # Vue 3 веб-клиент
+├── backend/              # FastAPI server, auth/stream services, WS manager, and tests
+├── desktop/              # Windows Go agent and native C++ module (desktop/native)
+├── frontend/             # Vue 3 web client
 ├── docker-compose.yml    # Redis + backend (127.0.0.1:5060 -> 8000)
-├── Dockerfile            # Сборка backend-образа на python:3.12-slim
-├── requirements.txt      # Python-зависимости сервера
-├── requirements-dev.txt  # Dev-зависимости (ruff, mypy, pre-commit)
-└── .env.example          # Шаблон переменных окружения
+├── Dockerfile            # Backend image based on python:3.12-slim
+├── README.md             # English documentation (primary)
+├── README.ru.md          # Russian documentation
+├── requirements.txt      # Backend Python dependencies
+├── requirements-dev.txt  # Dev dependencies (ruff, mypy, pre-commit)
+└── .env.example          # Environment variables template
 ```
 
 ---
 
-## Сборка и запуск
+## Build & Run
 
-### 1. Серверная часть (VPS)
+### 1. Server Setup (VPS)
 
-1. Клонируйте репозиторий и создайте `.env`:
+1. Clone the repository and create `.env`:
    ```bash
    git clone https://github.com/Chabupelik/Deskrift.git
    cd Deskrift
    cp .env.example .env
    ```
 
-2. Заполните `.env`:
+2. Fill in `.env`:
    ```env
    TELEGRAM_BOT_TOKEN=your_bot_token_here
    TELEGRAM_WEBHOOK_SECRET=change_me_to_random_string
@@ -151,36 +155,36 @@ Self-hosted система удалённого рабочего стола дл
    SHOW_DOCS=false
    ```
 
-3. Запустите сервисы:
+3. Start the services:
    ```bash
    docker compose up -d --build
    ```
-   Контейнер `backend` слушает `127.0.0.1:5060`; перед ним рекомендуется поставить Nginx с TLS (`HTTPS` / `WSS`), проксирующий статический билд `frontend/dist` и API/WebSocket-маршруты (`/api`, `/ws`).
+   The `backend` container binds to `127.0.0.1:5060`; place Nginx with TLS (`HTTPS` / `WSS`) in front to serve the static `frontend/dist` bundle and proxy API/WebSocket routes (`/api`, `/ws`).
 
-### 2. Десктоп-агент (Windows 10/11 x64)
+### 2. Desktop Agent (Windows 10/11 x64)
 
-Внешние бинарники (в том числе `ffmpeg.exe`) не требуются: готовый `deskrift_media.dll` уже лежит в `desktop/internal/encoder/` и вшивается внутрь `deskrift.exe`.
+No external binaries (including `ffmpeg.exe`) are needed: the prebuilt `deskrift_media.dll` resides in `desktop/internal/encoder/` and is compiled into `deskrift.exe`.
 
-* **Сборка `.exe`:**
+* **Build `.exe`:**
   ```bash
   cd desktop
   go build -ldflags="-H=windowsgui -s -w" -o deskrift.exe ./cmd/deskrift
   ```
-* **Пересборка нативной DLL из C++ (опционально, через MSYS2 MinGW64 + `mingw-w64-x86_64-openh264`):**
+* **Rebuild the native C++ DLL (optional, requires MSYS2 MinGW64 + `mingw-w64-x86_64-openh264`):**
   ```powershell
   powershell -ExecutionPolicy Bypass -File desktop/native/build.ps1
   ```
-* **Запуск и настройка:**
-  1. Запустите `deskrift.exe` (приложение работает в системном трее).
-  2. Откройте **«Настройки»** из меню трея и укажите адрес сервера (`wss://...`), `PC_SECRET` и при необходимости автозапуск. Настройки сохраняются в `%APPDATA%\Deskrift\config.json`, логи пишутся в `%APPDATA%\Deskrift\deskrift.log`.
-  3. Выбирайте качество, FPS и мониторы прямо в панели браузерной сессии.
+* **Run & Configure:**
+  1. Launch `deskrift.exe` (runs in the system tray).
+  2. Open **«Настройки»** from the tray menu and enter the server URL (`wss://...`), `PC_SECRET`, and optionally autostart. Settings are saved in `%APPDATA%\Deskrift\config.json`, and logs are written to `%APPDATA%\Deskrift\deskrift.log`.
+  3. Adjust quality, FPS, and active monitor directly from the browser control bar.
 
-### 3. Требования к браузеру
-* **Chrome / Edge / Brave:** WebCodecs поддерживается из коробки.
-* **Firefox / LibreWolf:** при необходимости включите `dom.media.webcodecs.enabled = true` в `about:config` (и добавьте сайт в исключения / отключите `privacy.resistFingerprinting`, если браузер блокирует Canvas/WebCodecs или события клавиатуры).
+### 3. Browser Requirements
+* **Chrome / Edge / Brave:** WebCodecs is supported out of the box.
+* **Firefox / LibreWolf:** Enable `dom.media.webcodecs.enabled = true` in `about:config` if needed (and whitelist the site / disable `privacy.resistFingerprinting` if Canvas/WebCodecs or keyboard events are blocked).
 
 ---
 
-## Лицензия
+## License
 
-Проект распространяется под лицензией **[MIT](LICENSE)**. Заголовочный файл NVENC API (`desktop/native/third_party/nvEncodeAPI.h`) поставляется под лицензией MIT, библиотека OpenH264 — под лицензией BSD-2-Clause.
+This project is licensed under the **[MIT](LICENSE)** License. The NVENC API header (`desktop/native/third_party/nvEncodeAPI.h`) is provided under the MIT license, and OpenH264 under the BSD-2-Clause license.
