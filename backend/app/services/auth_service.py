@@ -1,7 +1,9 @@
 from __future__ import annotations
 
+import asyncio
 import logging
 import uuid
+from collections.abc import AsyncGenerator
 from typing import Annotated
 
 import redis.asyncio as aioredis
@@ -66,7 +68,6 @@ class AuthService:
             return LoginCheckResponse(status="expired")
 
         if status_val == "approved":
-            # Consume atomically so concurrent check_login/SSE calls cannot mint two tokens
             consumed = await self.redis.delete(f"login_request:{login_id}")
             if consumed == 0:
                 return LoginCheckResponse(status="expired")
@@ -95,6 +96,33 @@ class AuthService:
             return LoginCheckResponse(status="rejected")
 
         return LoginCheckResponse(status="pending")
+
+    async def iter_login_status(
+        self,
+        login_id: str,
+        client_ip: str | None = None,
+        *,
+        timeout_seconds: float = 125.0,
+        poll_interval: float = 0.5,
+    ) -> AsyncGenerator[LoginCheckResponse, None]:
+        loop = asyncio.get_running_loop()
+        deadline = loop.time() + timeout_seconds
+
+        while loop.time() < deadline:
+            raw = await self.redis.get(f"login_request:{login_id}")
+
+            if raw is None:
+                yield LoginCheckResponse(status="expired")
+                return
+
+            if raw in ("approved", "rejected"):
+                yield await self.check_login(login_id, client_ip)
+                return
+
+            yield LoginCheckResponse(status="pending")
+            await asyncio.sleep(poll_interval)
+
+        yield LoginCheckResponse(status="expired")
 
     async def revoke_token(self, token: str, telegram_id: int) -> None:
         await self.redis.set(
