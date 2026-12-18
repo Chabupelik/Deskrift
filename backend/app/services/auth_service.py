@@ -12,7 +12,7 @@ from fastapi import Depends, HTTPException, status
 from app.core.config import Settings, get_settings
 from app.core.security import create_jwt
 from app.db.redis import RedisClient
-from app.integrations.telegram import telegram_client
+from app.integrations.telegram import keyboards, notifications, telegram_client
 from app.schemas.auth import LoginCheckResponse, LoginInitResponse
 from app.schemas.telegram import TelegramUpdate
 from app.websocket.manager import manager
@@ -44,7 +44,7 @@ class AuthService:
         await self.redis.set(f"login_ip:{login_id}", client_ip, ex=expires_in)
         await self.redis.set(pending_key, login_id, ex=expires_in)
 
-        await telegram_client.send_login_request(
+        await notifications.send_login_request(
             chat_id=self.settings.allowed_telegram_id,
             client_ip=client_ip,
             login_id=login_id,
@@ -155,8 +155,8 @@ class AuthService:
         )
         message_id = cq.message.message_id if cq.message else None
 
-        if cq.data.startswith("approve:"):
-            login_id = cq.data.split(":", 1)[1]
+        if cq.data.startswith(keyboards.CALLBACK_APPROVE):
+            login_id = cq.data.removeprefix(keyboards.CALLBACK_APPROVE)
             current_status = await self.redis.get(f"login_request:{login_id}")
             if current_status == "pending":
                 await self.redis.set(f"login_request:{login_id}", "approved", ex=120)
@@ -166,7 +166,7 @@ class AuthService:
                     text="Вход разрешен",
                 )
                 if message_id:
-                    await telegram_client.notify_login_approved(
+                    await notifications.notify_login_approved(
                         chat_id=chat_id,
                         message_id=message_id,
                         telegram_id=self.settings.allowed_telegram_id,
@@ -177,8 +177,8 @@ class AuthService:
                     text="Запрос устарел или уже обработан",
                 )
 
-        elif cq.data.startswith("reject:"):
-            login_id = cq.data.split(":", 1)[1]
+        elif cq.data.startswith(keyboards.CALLBACK_REJECT):
+            login_id = cq.data.removeprefix(keyboards.CALLBACK_REJECT)
             await self.redis.set(f"login_request:{login_id}", "rejected", ex=60)
             await self._clear_pending_for_login(login_id)
             await telegram_client.answer_callback_query(
@@ -186,14 +186,14 @@ class AuthService:
                 text="Вход отклонен",
             )
             if message_id:
-                await telegram_client.notify_login_rejected(
+                await notifications.notify_login_rejected(
                     chat_id=chat_id,
                     message_id=message_id,
                 )
 
-        elif cq.data.startswith("revoke:"):
+        elif cq.data.startswith(keyboards.CALLBACK_REVOKE):
             try:
-                user_id = int(cq.data.split(":", 1)[1])
+                user_id = int(cq.data.removeprefix(keyboards.CALLBACK_REVOKE))
             except ValueError:
                 return
             token = await self.redis.get(f"active_session:{user_id}")
@@ -207,7 +207,7 @@ class AuthService:
                 text="Сессия завершена",
             )
             if message_id:
-                await telegram_client.notify_session_revoked(
+                await notifications.notify_session_revoked(
                     chat_id=chat_id,
                     message_id=message_id,
                 )
