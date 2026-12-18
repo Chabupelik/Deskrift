@@ -154,12 +154,10 @@ jobs:
           script: |
             set -e
             cd ~/Deskrift
-            rm -rf frontend/.dist_old
-            if [ -d frontend/dist ]; then
-              mv frontend/dist frontend/.dist_old
-            fi
-            mv ~/Deskrift/.dist_staging frontend/dist
-            rm -rf frontend/.dist_old
+            mkdir -p frontend/dist
+            rm -rf frontend/dist/*
+            cp -a ~/Deskrift/.dist_staging/. frontend/dist/
+            rm -rf ~/Deskrift/.dist_staging
             docker compose up -d --build
             docker image prune -f
 
