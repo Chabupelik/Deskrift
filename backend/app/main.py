@@ -8,7 +8,6 @@ from contextlib import asynccontextmanager
 
 from fastapi import Depends, FastAPI, Request, Response, status
 from fastapi.exceptions import RequestValidationError
-from fastapi.middleware.cors import CORSMiddleware
 from fastapi.responses import JSONResponse
 from pydantic import ValidationError
 from starlette.exceptions import HTTPException as StarletteHTTPException
@@ -26,6 +25,8 @@ logging.basicConfig(
     datefmt="%Y-%m-%d %H:%M:%S",
     handlers=[logging.StreamHandler(sys.stdout)],
 )
+logging.getLogger("httpx").setLevel(logging.WARNING)
+logging.getLogger("httpcore").setLevel(logging.WARNING)
 logger = logging.getLogger("deskrift_api")
 
 _SENSITIVE_PARAMS = re.compile(
@@ -34,7 +35,6 @@ _SENSITIVE_PARAMS = re.compile(
 
 
 def _mask_query(query: str) -> str:
-    """Replace values of sensitive query parameters with *** in log output."""
     return _SENSITIVE_PARAMS.sub(r"\1***", query)
 
 
@@ -42,8 +42,6 @@ _SILENT_PROBE_PATHS = frozenset({"/health", "/ready"})
 
 
 class _HealthProbeAccessFilter(logging.Filter):
-    """Drop successful /health and /ready records from uvicorn.access."""
-
     def filter(self, record: logging.LogRecord) -> bool:
         args = record.args
         if isinstance(args, tuple) and len(args) >= 5:
@@ -105,14 +103,6 @@ app = FastAPI(
     lifespan=lifespan,
 )
 
-app.add_middleware(
-    CORSMiddleware,
-    allow_origins=["*"],
-    allow_credentials=False,
-    allow_methods=["*"],
-    allow_headers=["*"],
-)
-
 
 @app.middleware("http")
 async def log_requests_middleware(request: Request, call_next):
@@ -149,20 +139,10 @@ async def http_exception_handler(request: Request, exc: StarletteHTTPException):
 
 
 @app.exception_handler(RequestValidationError)
-async def validation_exception_handler(request: Request, exc: RequestValidationError):
-    errors = [
-        f"[{' -> '.join(str(x) for x in e['loc'])}]: {e['msg']}" for e in exc.errors()
-    ]
-    return JSONResponse(
-        status_code=status.HTTP_422_UNPROCESSABLE_ENTITY,
-        content=ResponseError(
-            message="Ошибка валидации входных данных", details=errors
-        ).model_dump(),
-    )
-
-
 @app.exception_handler(ValidationError)
-async def pydantic_validation_exception_handler(request: Request, exc: ValidationError):
+async def validation_exception_handler(
+    request: Request, exc: RequestValidationError | ValidationError
+) -> JSONResponse:
     errors = [
         f"[{' -> '.join(str(x) for x in e['loc'])}]: {e['msg']}" for e in exc.errors()
     ]

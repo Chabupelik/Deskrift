@@ -1,14 +1,18 @@
 from __future__ import annotations
 
+import logging
 import sys
 import unittest
 from pathlib import Path
 from unittest.mock import AsyncMock
 
+import httpx
+
 BACKEND_DIR = Path(__file__).resolve().parents[1]
 if str(BACKEND_DIR) not in sys.path:
     sys.path.insert(0, str(BACKEND_DIR))
 
+import app.main  # noqa: E402, F401
 from app.integrations.telegram import (  # noqa: E402
     TelegramClient,
     keyboards,
@@ -96,6 +100,49 @@ class TestTelegramIntegration(unittest.IsolatedAsyncioTestCase):
 
     def test_package_exports_singleton(self) -> None:
         self.assertIsInstance(telegram_client, TelegramClient)
+
+    async def test_bot_token_not_logged_on_request_or_error(self) -> None:
+        secret = "123456:SECRET_BOT_TOKEN"
+        client = TelegramClient(token=secret)
+        await client.close()
+        client._client = httpx.AsyncClient(
+            transport=httpx.MockTransport(
+                lambda r: httpx.Response(
+                    200, json={"ok": True, "result": {"message_id": 1}}
+                )
+            )
+        )
+        try:
+            httpx_logger = logging.getLogger("httpx")
+            self.assertEqual(httpx_logger.level, logging.WARNING)
+            self.assertFalse(httpx_logger.isEnabledFor(logging.INFO))
+
+            with self.assertLogs("httpx", level="INFO") as httpx_logs:
+                msg_id = await client.send_message(100, "hello")
+            self.assertEqual(msg_id, 1)
+            self.assertNotIn(secret, "\n".join(httpx_logs.output))
+            self.assertIn(
+                "https://api.telegram.org/bot***/sendMessage",
+                "\n".join(httpx_logs.output),
+            )
+
+            def _raise(request: httpx.Request) -> httpx.Response:
+                raise httpx.ConnectError(
+                    f"Connection failed for {request.url}", request=request
+                )
+
+            await client.close()
+            client._client = httpx.AsyncClient(transport=httpx.MockTransport(_raise))
+            with self.assertLogs(
+                "app.integrations.telegram.client", level="ERROR"
+            ) as logs:
+                result = await client.send_message(100, "hello")
+            self.assertIsNone(result)
+            joined = "\n".join(logs.output)
+            self.assertNotIn(secret, joined)
+            self.assertIn("https://api.telegram.org/bot***/sendMessage", joined)
+        finally:
+            await client.close()
 
 
 if __name__ == "__main__":
