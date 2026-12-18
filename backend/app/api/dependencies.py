@@ -71,7 +71,6 @@ _PROXY_FORWARDING_HEADERS = (
 
 
 def verify_internal_access(request: Request) -> None:
-    """Allow access only to direct local/internal requests without reverse-proxy headers."""
     peer_host = request.client.host if request.client and request.client.host else ""
     if not _is_internal_ip(peer_host):
         raise HTTPException(
@@ -92,8 +91,6 @@ InternalAccess = Annotated[None, Depends(verify_internal_access)]
 def get_client_ip(request: HTTPConnection) -> str:
     peer_host = request.client.host if request.client and request.client.host else ""
 
-    # Only trust forwarding headers when the direct TCP connection comes from
-    # a local/private reverse proxy (e.g. host Nginx or Docker bridge).
     if peer_host and _is_trusted_proxy(peer_host):
         x_real_ip = request.headers.get("x-real-ip")
         if x_real_ip:

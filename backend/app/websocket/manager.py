@@ -144,8 +144,6 @@ class ConnectionManager:
             return True
 
         if len(state.video_deque) >= MAX_VIDEO_QUEUE:
-            # Never drop an isolated P-frame and keep queuing later P-frames;
-            # pause until the next keyframe to preserve H.264 integrity.
             state.dropping_until_key = True
             return False
 
