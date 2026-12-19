@@ -92,8 +92,8 @@ Self-hosted система удалённого рабочего стола дл
 
 ## Безопасность и авторизация
 
-* **Вход через Telegram:** при открытии страницы входа создаётся временная заявка (TTL 120 с), клиент подписывается на её статус по SSE (`/api/v1/auth/login/{login_id}/events`), а бот отправляет сообщение владельцу с IP, временем и кнопками подтверждения/блокировки. После подтверждения выдаётся одноразовый токен доступа, который отзывается при закрытии WebSocket-сессии.
-* **Ограничение запросов и IP:** rate-limiting реализован в Redis; заголовки `X-Real-IP` / `X-Forwarded-For` учитываются только при подключении через доверенные локальные/приватные адреса прокси.
+* **Вход через Telegram:** при открытии страницы входа создаётся временная заявка (TTL 120 с), клиент подписывается на её статус по SSE (`/api/v1/auth/login/{login_id}/events`), а бот отправляет владельцу сообщение с IP-адресом и кнопками подтверждения/отклонения (а после входа — кнопкой завершения сессии). После подтверждения выдаётся JWT-токен, привязанный к активной сессии в Redis, который отзывается при закрытии WebSocket-сессии или по кнопке в боте.
+* **Ограничение запросов, IP и защита:** rate-limiting реализован в Redis; заголовки `X-Real-IP` / `X-Forwarded-For` учитываются только при подключении через доверенные локальные/приватные адреса прокси. Webhook проверяется по `X-Telegram-Bot-Api-Secret-Token`, `/health` и `/ready` доступны только по прямому внутреннему запросу без proxy-заголовков, `CORS_ORIGINS` по умолчанию отключён (`[]`), а чувствительные query-параметры (`token`, `secret`, `password`, `key`) и токен Telegram-бота маскируются в логах.
 * **Авторизация агента:** десктопное приложение подключается к `/ws/pc` по `PC_SECRET`.
 
 ---
@@ -105,9 +105,9 @@ Self-hosted система удалённого рабочего стола дл
 | **Desktop Agent** | Go (`go.mod`: 1.26, `x/sys`, `gorilla/websocket`, `gonutz/wui/v2`, `energye/systray`), Win32 API |
 | **Нативный медиа-движок** | C++17 (`deskrift_media.dll`), D3D11 / DXGI Desktop Duplication, GDI `BitBlt`, NVENC SDK, статический OpenH264 |
 | **Web Frontend** | Vue 3, TypeScript, Vite, Pinia, Vue Router, WebCodecs API, HTML5 Canvas |
-| **Relay Backend** | Python 3.12, FastAPI, Uvicorn, `httpx`, `pyjwt`, `pydantic-settings`, `websockets` |
+| **Relay Backend** | Python 3.12, FastAPI, Uvicorn, `httpx`, `pyjwt`, `pydantic-settings`, `redis`, `websockets` |
 | **Хранилище** | Redis 7 |
-| **Инфраструктура** | Docker, Docker Compose, reverse proxy (Nginx) |
+| **Инфраструктура** | Docker, Docker Compose, reverse proxy (Nginx), GitHub Actions |
 
 ---
 
@@ -115,11 +115,13 @@ Self-hosted система удалённого рабочего стола дл
 
 ```text
 .
-├── backend/              # FastAPI сервер, auth/stream сервисы, WS-менеджер и тесты
+├── .github/              # CI/CD пайплайн GitHub Actions
+├── backend/              # FastAPI сервер, сервисы, интеграция Telegram, WS-менеджер и тесты
 ├── desktop/              # Windows-агент на Go и нативный C++ модуль (desktop/native)
 ├── frontend/             # Vue 3 веб-клиент
 ├── docker-compose.yml    # Redis + backend (127.0.0.1:5060 -> 8000)
 ├── Dockerfile            # Сборка backend-образа на python:3.12-slim
+├── pyproject.toml        # Конфигурация Ruff и Mypy
 ├── README.md             # Документация на английском (основная)
 ├── README.ru.md          # Документация на русском
 ├── requirements.txt      # Python-зависимости сервера
@@ -153,6 +155,7 @@ Self-hosted система удалённого рабочего стола дл
    REDIS_PORT=6379
    REDIS_DB=0
    SHOW_DOCS=false
+   CORS_ORIGINS=[]
    ```
 
 3. Запустите сервисы:

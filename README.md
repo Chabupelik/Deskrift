@@ -92,8 +92,8 @@ The project consists of three components: **Desktop Agent** (Windows), **Relay B
 
 ## Security and Authentication
 
-* **Telegram Login:** Opening the login page creates a short-lived request (120s TTL), the client subscribes to status updates over SSE (`/api/v1/auth/login/{login_id}/events`), and the bot notifies the owner with IP, timestamp, and approve/block buttons. Once approved, a one-time access token is issued and revoked as soon as the WebSocket session closes.
-* **Rate Limiting & IP:** Rate limiting runs in Redis; `X-Real-IP` / `X-Forwarded-For` headers are honored only when requests arrive from trusted local/private proxy addresses.
+* **Telegram Login:** Opening the login page creates a short-lived request (120s TTL), the client subscribes to status updates over SSE (`/api/v1/auth/login/{login_id}/events`), and the bot notifies the owner with the client IP and approve/reject buttons (plus a session-revoke button after approval). Once approved, a JWT access token bound to the active Redis session is issued and revoked as soon as the WebSocket session closes or the owner revokes it.
+* **Rate Limiting, IP & Hardening:** Rate limiting runs in Redis; `X-Real-IP` / `X-Forwarded-For` headers are honored only when requests arrive from trusted local/private proxy addresses. Telegram webhook calls require `X-Telegram-Bot-Api-Secret-Token`, `/health` and `/ready` accept only direct internal requests without proxy forwarding headers, `CORS_ORIGINS` is disabled by default (`[]`), and sensitive query parameters (`token`, `secret`, `password`, `key`) as well as the Telegram bot token are redacted from logs.
 * **Agent Auth:** The desktop client authenticates to `/ws/pc` using `PC_SECRET`.
 
 ---
@@ -105,9 +105,9 @@ The project consists of three components: **Desktop Agent** (Windows), **Relay B
 | **Desktop Agent** | Go (`go.mod`: 1.26, `x/sys`, `gorilla/websocket`, `gonutz/wui/v2`, `energye/systray`), Win32 API |
 | **Native Media Engine** | C++17 (`deskrift_media.dll`), D3D11 / DXGI Desktop Duplication, GDI `BitBlt`, NVENC SDK, static OpenH264 |
 | **Web Frontend** | Vue 3, TypeScript, Vite, Pinia, Vue Router, WebCodecs API, HTML5 Canvas |
-| **Relay Backend** | Python 3.12, FastAPI, Uvicorn, `httpx`, `pyjwt`, `pydantic-settings`, `websockets` |
+| **Relay Backend** | Python 3.12, FastAPI, Uvicorn, `httpx`, `pyjwt`, `pydantic-settings`, `redis`, `websockets` |
 | **Storage** | Redis 7 |
-| **Infrastructure** | Docker, Docker Compose, reverse proxy (Nginx) |
+| **Infrastructure** | Docker, Docker Compose, reverse proxy (Nginx), GitHub Actions |
 
 ---
 
@@ -115,11 +115,13 @@ The project consists of three components: **Desktop Agent** (Windows), **Relay B
 
 ```text
 .
-├── backend/              # FastAPI server, auth/stream services, WS manager, and tests
+├── .github/              # GitHub Actions CI/CD workflow
+├── backend/              # FastAPI server, services, Telegram integration, WS manager, and tests
 ├── desktop/              # Windows Go agent and native C++ module (desktop/native)
 ├── frontend/             # Vue 3 web client
 ├── docker-compose.yml    # Redis + backend (127.0.0.1:5060 -> 8000)
 ├── Dockerfile            # Backend image based on python:3.12-slim
+├── pyproject.toml        # Ruff and Mypy configuration
 ├── README.md             # English documentation (primary)
 ├── README.ru.md          # Russian documentation
 ├── requirements.txt      # Backend Python dependencies
@@ -153,6 +155,7 @@ The project consists of three components: **Desktop Agent** (Windows), **Relay B
    REDIS_PORT=6379
    REDIS_DB=0
    SHOW_DOCS=false
+   CORS_ORIGINS=[]
    ```
 
 3. Start the services:
