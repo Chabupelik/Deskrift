@@ -26,9 +26,7 @@ def _install_token_redactor() -> None:
     redactor = _TelegramTokenRedactor()
     for logger_name in ("httpx", "httpcore"):
         transport_logger = logging.getLogger(logger_name)
-        if not any(
-            isinstance(f, _TelegramTokenRedactor) for f in transport_logger.filters
-        ):
+        if not any(isinstance(f, _TelegramTokenRedactor) for f in transport_logger.filters):
             transport_logger.addFilter(redactor)
     for handler in logging.getLogger().handlers:
         if not any(isinstance(f, _TelegramTokenRedactor) for f in handler.filters):
@@ -48,9 +46,7 @@ class TelegramClient:
     async def close(self) -> None:
         await self._client.aclose()
 
-    async def _post(
-        self, method: str, payload: dict[str, Any]
-    ) -> dict[str, Any] | None:
+    async def _post(self, method: str, payload: dict[str, Any]) -> dict[str, Any] | None:
         if not self.token:
             return None
 

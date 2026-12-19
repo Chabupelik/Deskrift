@@ -102,14 +102,12 @@ class TestTelegramIntegration(unittest.IsolatedAsyncioTestCase):
         self.assertIsInstance(telegram_client, TelegramClient)
 
     async def test_bot_token_not_logged_on_request_or_error(self) -> None:
-        secret = "123456:SECRET_BOT_TOKEN"
+        secret = "123456:SECRET_BOT_TOKEN"  # noqa: S105
         client = TelegramClient(token=secret)
         await client.close()
         client._client = httpx.AsyncClient(
             transport=httpx.MockTransport(
-                lambda r: httpx.Response(
-                    200, json={"ok": True, "result": {"message_id": 1}}
-                )
+                lambda r: httpx.Response(200, json={"ok": True, "result": {"message_id": 1}})
             )
         )
         try:
@@ -127,15 +125,11 @@ class TestTelegramIntegration(unittest.IsolatedAsyncioTestCase):
             )
 
             def _raise(request: httpx.Request) -> httpx.Response:
-                raise httpx.ConnectError(
-                    f"Connection failed for {request.url}", request=request
-                )
+                raise httpx.ConnectError(f"Connection failed for {request.url}", request=request)
 
             await client.close()
             client._client = httpx.AsyncClient(transport=httpx.MockTransport(_raise))
-            with self.assertLogs(
-                "app.integrations.telegram.client", level="ERROR"
-            ) as logs:
+            with self.assertLogs("app.integrations.telegram.client", level="ERROR") as logs:
                 result = await client.send_message(100, "hello")
             self.assertIsNone(result)
             joined = "\n".join(logs.output)

@@ -30,9 +30,7 @@ logging.getLogger("httpx").setLevel(logging.WARNING)
 logging.getLogger("httpcore").setLevel(logging.WARNING)
 logger = logging.getLogger("deskrift_api")
 
-_SENSITIVE_PARAMS = re.compile(
-    r"((?:^|&)(?:token|secret|password|key)=)[^&]*", re.IGNORECASE
-)
+_SENSITIVE_PARAMS = re.compile(r"((?:^|&)(?:token|secret|password|key)=)[^&]*", re.IGNORECASE)
 
 
 def _mask_query(query: str) -> str:
@@ -59,8 +57,7 @@ class _HealthProbeAccessFilter(logging.Filter):
 def _install_access_log_filter() -> None:
     access_logger = logging.getLogger("uvicorn.access")
     if not any(
-        isinstance(existing, _HealthProbeAccessFilter)
-        for existing in access_logger.filters
+        isinstance(existing, _HealthProbeAccessFilter) for existing in access_logger.filters
     ):
         access_logger.addFilter(_HealthProbeAccessFilter())
 
@@ -153,9 +150,7 @@ async def http_exception_handler(request: Request, exc: StarletteHTTPException):
 async def validation_exception_handler(
     request: Request, exc: RequestValidationError | ValidationError
 ) -> JSONResponse:
-    errors = [
-        f"[{' -> '.join(str(x) for x in e['loc'])}]: {e['msg']}" for e in exc.errors()
-    ]
+    errors = [f"[{' -> '.join(str(x) for x in e['loc'])}]: {e['msg']}" for e in exc.errors()]
     return JSONResponse(
         status_code=status.HTTP_422_UNPROCESSABLE_ENTITY,
         content=ResponseError(

@@ -98,9 +98,7 @@ class TestConnectionManagerAndStream(unittest.IsolatedAsyncioTestCase):
         mgr = ConnectionManager()
         auth_srv = SimpleNamespace()
         svc = StreamService(mgr, auth_srv)  # type: ignore[arg-type]
-        pc_ws = _FakeWebSocket(
-            incoming=[{"type": "websocket.disconnect", "code": 1000}]
-        )
+        pc_ws = _FakeWebSocket(incoming=[{"type": "websocket.disconnect", "code": 1000}])
         await svc.handle_pc_stream(pc_ws)  # type: ignore[arg-type]
         self.assertFalse(mgr.pc_online)
 
@@ -185,9 +183,7 @@ def _build_asgi_app(
     *,
     with_proxy_middleware: bool = False,
 ):
-    target_app = (
-        ProxyHeadersMiddleware(app, trusted_hosts="*") if with_proxy_middleware else app
-    )
+    target_app = ProxyHeadersMiddleware(app, trusted_hosts="*") if with_proxy_middleware else app
 
     async def wrapper(scope, receive, send) -> None:
         patched_scope = dict(scope)
@@ -207,9 +203,7 @@ class TestInternalProbesAndLogging(unittest.IsolatedAsyncioTestCase):
         *,
         with_proxy_middleware: bool = False,
     ) -> httpx.AsyncClient:
-        asgi_app = _build_asgi_app(
-            client_addr, with_proxy_middleware=with_proxy_middleware
-        )
+        asgi_app = _build_asgi_app(client_addr, with_proxy_middleware=with_proxy_middleware)
         transport = httpx.ASGITransport(app=asgi_app)
         return httpx.AsyncClient(transport=transport, base_url="http://testserver")
 

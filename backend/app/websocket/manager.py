@@ -37,6 +37,7 @@ class ConnectionManager:
         self.browser: WebSocket | None = None
         self._browser_state: _BrowserState | None = None
         self._pc_send_lock = asyncio.Lock()
+        self._background_tasks: set[asyncio.Task[None]] = set()
 
     async def connect_pc(self, ws: WebSocket) -> None:
         old_ws = self.pc if self.pc is not ws else None
@@ -44,15 +45,16 @@ class ConnectionManager:
         self.pc = ws
         if old_ws is not None:
             logger.info("Closing existing PC connection")
-            asyncio.create_task(_close_ws_safely(old_ws, "PC"))
+            task = asyncio.create_task(_close_ws_safely(old_ws, "PC"))
+            self._background_tasks.add(task)
+            task.add_done_callback(self._background_tasks.discard)
         logger.info("Desktop agent connected")
 
     def disconnect_pc(self, ws: WebSocket | None = None) -> bool:
-        if ws is None or self.pc is ws:
-            if self.pc is not None:
-                self.pc = None
-                logger.info("Desktop agent disconnected")
-                return True
+        if (ws is None or self.pc is ws) and self.pc is not None:
+            self.pc = None
+            logger.info("Desktop agent disconnected")
+            return True
         return False
 
     async def connect_browser(self, ws: WebSocket, token: str = "") -> None:

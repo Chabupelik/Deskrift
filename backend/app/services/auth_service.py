@@ -60,9 +60,7 @@ class AuthService:
         await self.redis.delete(f"pending_login_request:{login_ip}")
         return login_ip
 
-    async def check_login(
-        self, login_id: str, client_ip: str | None = None
-    ) -> LoginCheckResponse:
+    async def check_login(self, login_id: str, client_ip: str | None = None) -> LoginCheckResponse:
         status_val = await self.redis.get(f"login_request:{login_id}")
         if status_val is None:
             return LoginCheckResponse(status="expired")
@@ -86,7 +84,7 @@ class AuthService:
             return LoginCheckResponse(
                 status="approved",
                 access_token=token,
-                token_type="bearer",
+                token_type="bearer",  # noqa: S106
             )
 
         if status_val == "rejected":
@@ -125,9 +123,7 @@ class AuthService:
         yield LoginCheckResponse(status="expired")
 
     async def revoke_token(self, token: str, telegram_id: int) -> None:
-        await self.redis.set(
-            f"blacklist:{token}", "1", ex=self.settings.jwt_expire_minutes * 60
-        )
+        await self.redis.set(f"blacklist:{token}", "1", ex=self.settings.jwt_expire_minutes * 60)
         current_active = await self.redis.get(f"active_session:{telegram_id}")
         if current_active == token:
             await self.redis.delete(f"active_session:{telegram_id}")
@@ -150,9 +146,7 @@ class AuthService:
         if not cq.data:
             return
 
-        chat_id = (
-            cq.message.chat.id if cq.message else self.settings.allowed_telegram_id
-        )
+        chat_id = cq.message.chat.id if cq.message else self.settings.allowed_telegram_id
         message_id = cq.message.message_id if cq.message else None
 
         if cq.data.startswith(keyboards.CALLBACK_APPROVE):
@@ -196,8 +190,11 @@ class AuthService:
                 user_id = int(cq.data.removeprefix(keyboards.CALLBACK_REVOKE))
             except ValueError:
                 return
-            token = await self.redis.get(f"active_session:{user_id}")
-            if token:
+            raw_token = await self.redis.get(f"active_session:{user_id}")
+            if raw_token:
+                token = (
+                    raw_token.decode("utf-8") if isinstance(raw_token, bytes) else str(raw_token)
+                )
                 await self.revoke_token(token, user_id)
             else:
                 await self.redis.delete(f"active_session:{user_id}")

@@ -120,17 +120,13 @@ class TestAuthServiceSSE(unittest.IsolatedAsyncioTestCase):
                     resp = await client.get("/api/v1/auth/login/xyz/events")
 
             self.assertEqual(resp.status_code, 200)
-            self.assertTrue(
-                resp.headers["content-type"].startswith("text/event-stream")
-            )
+            self.assertTrue(resp.headers["content-type"].startswith("text/event-stream"))
             lines = [
                 json.loads(line.removeprefix("data: "))
                 for line in resp.text.splitlines()
                 if line.startswith("data: ")
             ]
-            self.assertEqual(
-                [item["status"] for item in lines], ["pending", "rejected"]
-            )
+            self.assertEqual([item["status"] for item in lines], ["pending", "rejected"])
         finally:
             app.dependency_overrides.clear()
 
